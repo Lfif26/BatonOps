@@ -1,0 +1,56 @@
+{
+  "config": {
+    "version": 1,
+    "modules": [
+      {
+        "id": "orchestration",
+        "name": "调度核心",
+        "description": "工单执行、项目状态和适配器契约",
+        "paths": [
+          "src/core.ts",
+          "src/contracts.ts",
+          "src/isolation-policy.ts",
+          "src/workflow-runner.ts"
+        ],
+        "declaredDependencies": [
+          "git-delivery"
+        ]
+      },
+      {
+        "id": "git-delivery",
+        "name": "Git 交付与工作树",
+        "description": "隔离执行、差异校验和验收集成",
+        "paths": [
+          "src/git.ts",
+          "src/git-delivery.ts",
+          "src/workflow-git.ts",
+          "src/worktree-inventory.ts"
+        ],
+        "declaredDependencies": []
+      },
+      {
+        "id": "desktop",
+        "name": "桌面看板",
+        "description": "通过项目服务展示工单、依赖与验收状态",
+        "paths": [
+          "desktop"
+        ],
+        "declaredDependencies": [
+          "orchestration"
+        ]
+      },
+      {
+        "id": "harnesses",
+        "name": "Harness 插件",
+        "description": "原生会话执行、权限与额度适配",
+        "paths": [
+          "plugins"
+        ],
+        "declaredDependencies": [
+          "orchestration"
+        ]
+      }
+    ]
+  },
+  "acceptedCommits": []
+}

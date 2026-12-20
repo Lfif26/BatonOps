@@ -1,0 +1,18 @@
+{
+  "name": "batonops",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node src/cli.ts ui",
+    "setup:desktop": "node scripts/setup-desktop.mjs",
+    "pack:portable": "node scripts/pack-portable.mjs",
+    "pack:portable:lite": "node scripts/pack-portable.mjs --no-electron",
+    "test": "node --disable-warning=ExperimentalWarning --test desktop/*.test.mjs desktop/views/*.test.mjs plugins/*/*.test.* plugins/dsh/test/approval.test.ts plugins/dsh/test/desktop.test.ts test/*.test.ts"
+  }
+}

@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BatonOps · 调度 — M11 治理与监控核心视图 · 视觉参考 v1.0</title>
+  <!-- 严格兼容 Electron CSP：零内联样式、零内联脚本、零外部字体/CDN、零 innerHTML、零 JS .style.* 写入 -->
+  <link rel="stylesheet" href="../../../desktop/tokens.css">
+  <link rel="stylesheet" href="reference.css">
+  <link rel="stylesheet" href="governance-ref.css">
+  <script defer src="governance-ref.js"></script>
+</head>
+<body>
+<header class="ref-header">
+  <span class="ao-brand">
+    <span class="ao-brand__mark"><i data-icon="baton"></i></span>
+    <span class="gov-brand-title">BatonOps<span class="gov-brand-sep" aria-hidden="true">·</span>调度</span>
+    <span class="ao-tag" data-font="sans">M11 治理参考</span>
+  </span>
+  <nav aria-label="参考页导航">
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="index.html"><i data-icon="arrow-left" data-size="xs"></i>设计系统总览</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="onboarding.html"><i data-icon="compass" data-size="xs"></i>新手指引</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#approval-inbox">1 · 审批与提问收件箱</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#watchdog-monitor">2 · Watchdog 巡检</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#milestones-ledger">3 · 里程碑台账</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#quota-cost-governance">4 · 额度与成本治理</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#governance-contract">5 · 契约速查</a>
+  </nav>
+  <div class="ao-seg" role="radiogroup" aria-label="主题切换" id="theme-seg">
+    <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-theme-value="light"><i data-icon="sun"></i>浅色</button>
+    <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-theme-value="dark"><i data-icon="moon"></i>深色</button>
+  </div>
+  <button type="button" class="ao-chip-btn" id="motion-toggle" aria-pressed="false" title="模拟系统「减少动画」">减少动画</button>
+</header>
+
+<main class="ref-page gov-ref-page">
+
+<!-- ======================================================================
+     SECTION 1 · 审批与提问收件箱（Approval & Input Inbox）
+     ====================================================================== -->
+<section class="ref-section" id="approval-inbox">
+  <header class="gov-sec-head">
+    <div class="gov-sec-head__copy">
+      <h1 class="ao-text-page">1 · 审批与提问收件箱（Approval &amp; Input Inbox）</h1>
+      <p>严格区分<strong>危险/命令审批</strong>（<code>approval</code>，琥珀警示条 + 命令摘要与工作树路径）、<strong>普通提问</strong>（<code>user_input</code>，中性说明 + 选项或文本输入）与<strong>终态只读记录</strong>（已过期 / 已取消 / 已解决，显式标示「已失效 · 不可再发送」且绝不渲染提交按钮）。所有决策动作均带二次防误触确认，执行前按 <code>runId + requestId + 指纹</code> 核验一致性。</p>
+    </div>
+    <div class="gov-demo-bar" role="group" aria-label="收件箱预览状态">
+      <span class="ao-text-meta">样例态</span>
+      <div class="ao-seg" role="radiogroup" aria-label="收件箱样例模式" id="inbox-scenario-seg">
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-inbox-scenario="mixed">待办混合态</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-inbox-scenario="empty">零待办安心态</button>
+      </div>
+      <button type="button" class="ao-btn" data-size="sm" id="inbox-reset-btn"><i data-icon="rotate-ccw" data-size="xs"></i>重置演示</button>
+    </div>
+  </header>
+
+  <div class="gov-window gov-window--inbox" id="inbox-window">
+    <header class="ao-topbar gov-topbar">
+      <span class="ao-brand gov-brand">
+        <span class="ao-brand__mark"><i data-icon="baton"></i></span>
+        <span class="gov-brand-title">BatonOps<span class="gov-brand-sep" aria-hidden="true">·</span>调度</span>
+      </span>
+      <span class="gov-topbar-divider" aria-hidden="true"></span>
+      <span class="ao-tag" data-tone="amber" data-font="sans"><i data-icon="bell" data-size="xs"></i>审批与提问收件箱</span>
+      <span class="ao-topbar__spacer"></span>
+      <span class="ao-conn" role="status">已连接</span>
+      <span class="ao-status" id="inbox-top-status" data-status="approval">
+        <span class="ao-status__dot"></span>
+        <span id="inbox-top-status-text">3 项待人工处理</span>
+      </span>
+      <span class="ao-text-meta ao-mono" id="inbox-sync-meta">快照 rev 42 · 已校验指纹</span>
+    </header>
+
+    <div class="gov-window__body gov-inbox-body">
+      <!-- 零待办安心态（空收件箱） -->
+      <section class="gov-inbox-calm" id="inbox-empty-calm" hidden aria-label="收件箱已清空">
+        <div class="gov-calm-card">
+          <span class="gov-calm-card__icon" aria-hidden="true"><i data-icon="shield-check" data-size="md"></i></span>
+          <span class="gov-eyebrow">INBOX CLEAR · ZERO PENDING</span>
+          <h2 class="ao-text-page">当前没有待你审批或回答的请求</h2>
+          <p class="ao-text-body">所有活跃 Worker 均在既定权限上限内平稳推进，没有需要人工放行的危险命令或阻断提问。一旦出现新的审批请求，顶栏通知徽标会即时提示。</p>
+          <div class="gov-calm-card__facts">
+            <span class="ao-tag" data-font="sans"><i data-icon="check-circle" data-size="xs"></i>待处理审批 0</span>
+            <span class="ao-tag" data-font="sans"><i data-icon="message" data-size="xs"></i>待回答提问 0</span>
+            <span class="ao-tag" data-font="sans"><i data-icon="lock" data-size="xs"></i>批量放行保持禁用</span>
+          </div>
+          <div class="gov-calm-card__actions">
+            <button type="button" class="ao-btn" id="inbox-calm-show-history"><i data-icon="clock" data-size="xs"></i>查看终态只读历史</button>
+            <button type="button" class="ao-btn ao-btn--primary" id="inbox-calm-restore"><i data-icon="rotate-ccw" data-size="xs"></i>切回待办混合样例</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 主双栏收件箱：左侧筛选列表 + 右侧上下文与二次防误触操作 -->
+      <div class="gov-inbox-split" id="inbox-split">
+        <aside class="gov-inbox-list-pane" aria-label="审批与提问列表">
+          <div class="gov-inbox-toolbar">
+            <div class="gov-filter-bar" role="tablist" aria-label="按请求类型筛选" id="inbox-filter-bar">
+              <button type="button" class="ao-chip-btn" role="tab" aria-selected="true" data-inbox-filter="all">
+                <span>全部</span>
+                <span class="ao-count" id="inbox-count-all">5</span>
+              </button>
+              <button type="button" class="ao-chip-btn" role="tab" aria-selected="false" data-inbox-filter="approval">
+                <span>仅审批</span>
+                <span class="ao-count" data-tone="amber" id="inbox-count-approval">2</span>
+              </button>
+              <button type="button" class="ao-chip-btn" role="tab" aria-selected="false" data-inbox-filter="user_input">
+                <span>仅提问</span>
+                <span class="ao-count" data-tone="accent" id="inbox-count-input">1</span>
+              </button>
+              <button type="button" class="ao-chip-btn" role="tab" aria-selected="false" data-inbox-filter="terminal">
+                <span>已失效</span>
+                <span class="ao-count" id="inbox-count-terminal">2</span>
+              </button>
+            </div>
+            <p class="gov-inbox-boundary ao-text-meta">
+              <i data-icon="lock" data-size="xs"></i>
+              <span>遵循 <code>approval-batch</code> 安全边界：命令放行仅支持逐项「允许一次」，绝不静默批量放行。</span>
+            </p>
+          </div>
+
+          <div class="gov-inbox-items" id="inbox-list" role="listbox" aria-label="收件箱请求条目"></div>
+        </aside>
+
+        <section class="gov-inbox-detail-pane" id="inbox-detail" aria-label="请求上下文与处理决策" aria-live="polite"></section>
+      </div>
+    </div>
+
+    <footer class="ao-statusbar">
+      <span id="inbox-status-summary">待审批 2 · 待回答 1 · 终态只读 2</span>
+      <span>决定校验：runId + requestId + 指纹</span>
+      <span class="ao-topbar__spacer"></span>
+      <span>BatonOps · 调度 v1.0</span>
+    </footer>
+  </div>
+</section>
+
+<!-- ======================================================================
+     SECTION 2 · Watchdog 实时巡检监控视图（Watchdog Live Monitor）
+     ====================================================================== -->
+<section class="ref-section" id="watchdog-monitor">
+  <header class="gov-sec-head">
+    <div class="gov-sec-head__copy">
+      <h2 class="ao-text-page">2 · Watchdog 实时巡检监控视图（Watchdog Live Monitor）</h2>
+      <p>严格映射 <code>watchdog.state</code> 只读观测模型：显式声明四大能力边界，顶部 5 项巡检指标卡与下方按严重级分组列表联动，展示无进展时长与静默阈值进度（原生 <code>&lt;progress&gt;</code>，零内联样式）、结构化诊断摘要与只读定位操作。</p>
+    </div>
+    <div class="gov-demo-bar" role="group" aria-label="Watchdog 预览状态">
+      <span class="ao-text-meta">样例态</span>
+      <div class="ao-seg" role="radiogroup" aria-label="Watchdog 样例态" id="wd-scenario-seg">
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-wd-scenario="alert">含告警态</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-wd-scenario="healthy">全部健康态</button>
+      </div>
+      <button type="button" class="ao-btn" data-size="sm" id="wd-refresh-btn"><i data-icon="rotate-ccw" data-size="xs"></i><span id="wd-refresh-label">刷新只读快照</span></button>
+    </div>
+  </header>
+
+  <div class="gov-window gov-window--watchdog" id="watchdog-window">
+    <header class="ao-topbar gov-topbar">
+      <span class="ao-brand gov-brand">
+        <span class="ao-brand__mark"><i data-icon="baton"></i></span>
+        <span class="gov-brand-title">BatonOps<span class="gov-brand-sep" aria-hidden="true">·</span>调度</span>
+      </span>
+      <span class="gov-topbar-divider" aria-hidden="true"></span>
+      <span class="ao-tag" data-tone="accent" data-font="sans"><i data-icon="activity" data-size="xs"></i>Watchdog 实时巡检</span>
+      <span class="ao-topbar__spacer"></span>
+      <span class="ao-status" id="wd-top-status" data-status="failed">
+        <span class="ao-status__dot"></span>
+        <span id="wd-top-status-text">需关注 · 含长静默与阻塞</span>
+      </span>
+      <span class="ao-text-meta ao-mono" id="wd-last-tick">最近巡检 23:42:15 · 定时器运行中</span>
+    </header>
+
+    <div class="gov-window__body gov-page-body">
+      <!-- 显式能力边界徽标条 -->
+      <div class="gov-cap-strip" role="note" aria-label="Watchdog 只读能力声明">
+        <span class="gov-cap-strip__label"><i data-icon="shield-check" data-size="xs"></i><strong>能力边界</strong></span>
+        <div class="gov-cap-badges">
+          <span class="ao-tag" data-tone="accent" data-font="sans"><i data-icon="eye" data-size="xs"></i>只读观测</span>
+          <span class="ao-tag" data-font="sans"><i data-icon="ban" data-size="xs"></i>不自动强杀</span>
+          <span class="ao-tag" data-font="sans"><i data-icon="rotate-ccw" data-size="xs"></i>不自动重试</span>
+          <span class="ao-tag" data-font="sans"><i data-icon="help-circle" data-size="xs"></i>不凭静默断定死亡</span>
+        </div>
+        <span class="ao-text-meta gov-cap-strip__hint">静默仅代表观察窗口内未收到新执行事件，模型与进程活性保持「未知」</span>
+      </div>
+
+      <!-- 顶部 5 项汇总指标卡 -->
+      <div class="gov-kpi-grid" id="wd-kpi-grid" role="group" aria-label="Watchdog 汇总指标"></div>
+
+      <!-- 按严重级分组的巡检列表 -->
+      <div class="gov-wd-groups" id="wd-groups" aria-live="polite"></div>
+    </div>
+
+    <footer class="ao-statusbar">
+      <span id="wd-status-summary">观察器：已启用 · 巡检间隔 15s · 事件 watchdog.attention</span>
+      <span>capabilities: readOnly=true · autoKill=false · autoRetry=false</span>
+      <span class="ao-topbar__spacer"></span>
+      <span>BatonOps · 调度 v1.0</span>
+    </footer>
+  </div>
+</section>
+
+<!-- ======================================================================
+     SECTION 3 · 里程碑阶段推进条与验收台账（Milestones Phase Strip）
+     ====================================================================== -->
+<section class="ref-section" id="milestones-ledger">
+  <header class="gov-sec-head">
+    <div class="gov-sec-head__copy">
+      <h2 class="ao-text-page">3 · 里程碑阶段推进条与验收台账（Milestones Phase Strip）</h2>
+      <p>对照 <code>milestones.state</code> 与 <code>docs/milestone-acceptance.json</code>：顶部 M01–M11 横向可点击阶段条清晰区分「已验收（基线锁定）」「进行中」「待开始」，下方台账展示基线 SHA、关联工单通过项/总数、实测与审计证据；缺失证据显式标注「未知」，绝不伪造完成度。</p>
+    </div>
+    <div class="gov-demo-bar" role="group" aria-label="里程碑台账预览状态">
+      <span class="ao-text-meta">证据样例</span>
+      <div class="ao-seg" role="radiogroup" aria-label="里程碑证据样例态" id="ms-scenario-seg">
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-ms-scenario="real">项目真实台账（9/11）</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-ms-scenario="missing">含缺失证据样例</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="gov-window gov-window--milestones" id="milestones-window">
+    <header class="ao-topbar gov-topbar">
+      <span class="ao-brand gov-brand">
+        <span class="ao-brand__mark"><i data-icon="baton"></i></span>
+        <span class="gov-brand-title">BatonOps<span class="gov-brand-sep" aria-hidden="true">·</span>调度</span>
+      </span>
+      <span class="gov-topbar-divider" aria-hidden="true"></span>
+      <span class="ao-tag" data-tone="accent" data-font="sans"><i data-icon="flag" data-size="xs"></i>交付 · 里程碑验收台账</span>
+      <span class="ao-topbar__spacer"></span>
+      <span class="ao-text-meta">计划来源 <code>docs/开发计划.md</code></span>
+      <span class="ao-status" data-status="done"><span class="ao-status__dot"></span><span id="ms-top-progress">9 / 11 已验收</span></span>
+    </header>
+
+    <div class="gov-window__body gov-page-body">
+      <!-- 里程碑阶段摘要与图例 -->
+      <div class="gov-ms-overview">
+        <div class="gov-ms-overview__head">
+          <div>
+            <span class="gov-eyebrow">MILESTONE PHASE STRIP · M01–M11</span>
+            <h3 class="ao-text-section" id="ms-overview-title">首版功能基线 M09 已锁定 · 当前优先 M10</h3>
+          </div>
+          <div class="gov-ms-legend" aria-label="阶段状态图例">
+            <span class="gov-legend-chip" data-ms-state="accepted"><span class="gov-legend-swatch"></span>已验收（<span class="ao-num" id="ms-count-accepted">9</span>）</span>
+            <span class="gov-legend-chip" data-ms-state="active"><span class="gov-legend-swatch"></span>进行中（<span class="ao-num" id="ms-count-active">1</span>）</span>
+            <span class="gov-legend-chip" data-ms-state="pending"><span class="gov-legend-swatch"></span>待开始（<span class="ao-num" id="ms-count-pending">1</span>）</span>
+          </div>
+        </div>
+
+        <!-- 横向可点击里程碑阶段推进条（M01–M11） -->
+        <div class="gov-phase-strip" id="ms-phase-strip" role="tablist" aria-label="里程碑阶段选择（M01 至 M11）"></div>
+      </div>
+
+      <!-- 选中里程碑验收详情卡 -->
+      <article class="gov-ms-detail milestone-stage" id="ms-detail-card" role="tabpanel" aria-live="polite"></article>
+    </div>
+
+    <footer class="ao-statusbar">
+      <span id="ms-status-baseline">首版功能基线：main@a000004</span>
+      <span>核验清单：docs/milestone-acceptance.json</span>
+      <span class="ao-topbar__spacer"></span>
+      <span>BatonOps · 调度 v1.0</span>
+    </footer>
+  </div>
+</section>
+
+<!-- ======================================================================
+     SECTION 4 · 模型额度与成本治理卡（Quota & Cost Budget Governance）
+     ====================================================================== -->
+<section class="ref-section" id="quota-cost-governance">
+  <header class="gov-sec-head">
+    <div class="gov-sec-head__copy">
+      <h2 class="ao-text-page">4 · 模型额度与成本治理卡（Quota &amp; Cost Budget Governance）</h2>
+      <p>分列<strong>订阅窗口额度</strong>（如 Codex 5h 窗口 + 7d 周窗口已用百分比、精确重置倒计时与受限阻塞态）与<strong>按量成本预算</strong>（如 DSH 当日已用/自然日上限、单工单上限、软告警与硬截断状态）。缺失遥测统一用 45° 斜纹标「未知」，绝不将工单耗时折算成模型额度。</p>
+    </div>
+    <div class="gov-demo-bar" role="group" aria-label="额度与预算样例态">
+      <span class="ao-text-meta">额度场景</span>
+      <div class="ao-seg" role="radiogroup" aria-label="切换额度与预算状态" id="quota-scenario-seg">
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-quota-scenario="safe">充裕</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-quota-scenario="warn">警戒</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-quota-scenario="exhausted">耗尽阻塞</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="gov-window gov-window--quota" id="quota-window">
+    <header class="ao-topbar gov-topbar">
+      <span class="ao-brand gov-brand">
+        <span class="ao-brand__mark"><i data-icon="baton"></i></span>
+        <span class="gov-brand-title">BatonOps<span class="gov-brand-sep" aria-hidden="true">·</span>调度</span>
+      </span>
+      <span class="gov-topbar-divider" aria-hidden="true"></span>
+      <span class="ao-tag" data-tone="accent" data-font="sans"><i data-icon="gauge" data-size="xs"></i>运行 · 额度与成本治理</span>
+      <span class="ao-topbar__spacer"></span>
+      <span class="ao-status" id="quota-top-status" data-status="approval">
+        <span class="ao-status__dot"></span>
+        <span id="quota-top-status-text">警戒 · 接近窗口或日预算阈值</span>
+      </span>
+      <span class="ao-text-meta ao-mono" id="quota-policy-meta">低额提醒 ≤20% · 时区 Asia/Shanghai</span>
+    </header>
+
+    <div class="gov-window__body gov-page-body">
+      <!-- 透明计量原则声明条 -->
+      <div class="gov-principle-bar" role="note">
+        <i data-icon="info"></i>
+        <div class="gov-principle-bar__copy">
+          <strong class="ao-text-card">事实计量边界：缺失遥测显式标「未知」，绝不以工单耗时折算模型额度</strong>
+          <p class="ao-text-meta">订阅窗口仅展示 Harness 实报的 <code>usedPercent</code> 与 <code>resetsAt</code>；按量费用预算仅在派发前校验阻断后续派发，不会声称在阈值处硬截正在执行的在途 Worker。</p>
+        </div>
+      </div>
+
+      <!-- 双栏主体：左栏订阅窗口额度 · 右栏按量成本预算 -->
+      <div class="gov-quota-columns" id="quota-columns" aria-live="polite">
+        <section class="gov-gov-panel" aria-label="订阅窗口额度">
+          <header class="gov-gov-panel__head">
+            <div>
+              <span class="gov-eyebrow">SUBSCRIPTION WINDOWS · SNAPSHOT.QUOTA</span>
+              <h3 class="ao-text-section">订阅窗口额度</h3>
+            </div>
+            <span class="ao-tag" data-font="sans">Harness 实报窗口</span>
+          </header>
+          <div class="gov-quota-stack" id="subscription-quota-list"></div>
+        </section>
+
+        <section class="gov-gov-panel" aria-label="按量成本预算">
+          <header class="gov-gov-panel__head">
+            <div>
+              <span class="gov-eyebrow">PAY-AS-YOU-GO · COST.BUDGET.STATE</span>
+              <h3 class="ao-text-section">按量成本预算</h3>
+            </div>
+            <span class="ao-tag" id="cost-enforcement-tag" data-tone="amber" data-font="sans">派发前门禁</span>
+          </header>
+          <div class="gov-quota-stack" id="cost-budget-panel"></div>
+        </section>
+      </div>
+    </div>
+
+    <footer class="ao-statusbar">
+      <span id="quota-status-summary">订阅源：Codex（实报） · OpenCodex（未知） · 费用台账：CNY / Asia/Shanghai</span>
+      <span class="ao-topbar__spacer"></span>
+      <span>BatonOps · 调度 v1.0</span>
+    </footer>
+  </div>
+</section>
+
+<!-- ======================================================================
+     SECTION 5 · 键盘操作与 M11 治理视图落地契约速查
+     ====================================================================== -->
+<section class="ref-section" id="governance-contract">
+  <header>
+    <h2 class="ao-text-page">5 · 键盘操作与 M11 治理视图落地契约速查</h2>
+    <p>供 M11 下游开发与审查对照：严格遵循 <code>docs/design-system.md</code> 第 5.8 / 8.1 节约束与真实后端只读/审批边界。</p>
+  </header>
+  <div class="ref-grid ref-grid--2">
+    <div class="ref-card">
+      <h3>键盘导航与防误触闭环</h3>
+      <dl class="gov-spec-list">
+        <dt><kbd>↑</kbd> / <kbd>↓</kbd></dt>
+        <dd>在审批与提问收件箱列表中逐项移动焦点并联动右侧详情</dd>
+        <dt><kbd>←</kbd> / <kbd>→</kbd></dt>
+        <dd>在里程碑阶段推进条（M01–M11）之间横向切换验收台账</dd>
+        <dt><kbd>Esc</kbd></dt>
+        <dd>取消当前进行中的审批/回答二次确认态，不提交任何决策</dd>
+        <dt>二次确认</dt>
+        <dd>批准、拒绝与发送回答均走行内二次确认，禁止弹窗套弹窗</dd>
+      </dl>
+    </div>
+    <div class="ref-card">
+      <h3>CSP、Token 与真实后端硬边界</h3>
+      <dl class="gov-spec-list">
+        <dt>Electron CSP</dt>
+        <dd>零内联样式、零内联脚本、零外部 URL、零 <code>innerHTML</code>、零 JS <code>.style.*</code> 写入</dd>
+        <dt>进度条实现</dt>
+        <dd>全部采用原生 <code>&lt;progress&gt;</code> + 语义 <code>data-*</code> 属性驱动，未知态以 45° 斜纹呈现</dd>
+        <dt>Watchdog 只读</dt>
+        <dd>明确只读观测，不自动强杀/不自动重试/不凭静默推断死亡，操作仅限安全定位</dd>
+        <dt>缺失证据</dt>
+        <dd>审批终态无提交按钮；里程碑与额度缺数据时显式标「未知」，不伪造 <code>0%</code> 或完成度</dd>
+      </dl>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<div class="ao-toast-region" id="notice" role="status" aria-live="polite" data-floating></div>
+</body>
+</html>

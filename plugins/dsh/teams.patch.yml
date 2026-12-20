@@ -1,0 +1,5 @@
+# Native default for NEW sessions explicitly requesting Agent Teams.
+- id: agent-team
+  config:
+    defaultEnabled: true
+

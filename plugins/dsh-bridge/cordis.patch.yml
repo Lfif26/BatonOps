@@ -1,0 +1,3 @@
+- insert:
+    - id: orchestrator-dsh-bridge-v1
+      name: ./host.mjs

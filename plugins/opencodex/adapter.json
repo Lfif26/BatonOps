@@ -1,0 +1,10 @@
+{
+  "id": "opencodex",
+  "title": "OpenCodex",
+  "entry": "adapter.ts",
+  "enabledByDefault": false,
+  "profileFields": {
+    "opencodexBin": "string",
+    "codexConfigProfile": "string"
+  }
+}

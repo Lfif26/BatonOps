@@ -1,0 +1,16 @@
+# Invocation-only overrides. Let only the selected session consume this process.
+- id: schedule
+  disabled: true
+- id: tool-schedule
+  disabled: true
+- id: credentials
+  config:
+    path: !!js "process.env.ORCHESTRATOR_DSH_CREDENTIAL_FILE"
+    watch: false
+- id: sandbox-policy
+  config:
+    mode: !!js "process.env.DSH_PERMISSION_MODE"
+    workspaceRoot: !!js "process.cwd()"
+- id: session-title-llm
+  disabled: true
+

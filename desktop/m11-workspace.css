@@ -1,0 +1,21 @@
+/* BatonOps · 调度 · 壳层微调样式（主壳层在 layout.css / components.css） */
+#m11-stage:focus-visible {
+  outline: var(--ao-focus-w) solid var(--ao-focus-ring);
+  outline-offset: calc(var(--ao-focus-w) * -1);
+}
+
+/* 审批与提问收件箱右侧抽屉适配（位于 ao.views 末尾，避免被早期层覆写） */
+#ao-inbox-drawer .gov-inbox-watchdog {
+  max-inline-size: none;
+  min-block-size: 100%;
+}
+#ao-inbox-drawer .gov-topbar > .ao-tag:first-child,
+#ao-inbox-drawer .gov-topbar > .ao-topbar__spacer {
+  display: none;
+}
+#ao-inbox-drawer .gov-topbar > .ao-btn:last-child {
+  margin-inline-start: auto;
+}
+#ao-inbox-drawer .gov-inbox-split {
+  min-block-size: 0;
+}

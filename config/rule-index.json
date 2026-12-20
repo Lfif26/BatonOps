@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "policyRevision": "m15-01-v1",
+  "emergencyRevocation": false,
+  "project": {
+    "mode": "standard",
+    "permissions": [
+      "verify"
+    ],
+    "requiredChecks": [
+      "coverage",
+      "test-evidence"
+    ]
+  },
+  "rules": [
+    {
+      "id": "core-publish",
+      "patterns": [
+        "src/core.ts",
+        "src/publish-*.ts",
+        "src/git*.ts",
+        "src/repository-verification.ts",
+        "src/delivery-*.ts"
+      ],
+      "review": [
+        "publication-invariants"
+      ],
+      "tests": [
+        "core-publish"
+      ]
+    },
+    {
+      "id": "desktop-ui",
+      "patterns": [
+        "desktop/**"
+      ],
+      "review": [
+        "desktop-boundaries"
+      ],
+      "tests": [
+        "desktop-ui"
+      ]
+    },
+    {
+      "id": "adapters-plugins",
+      "patterns": [
+        "plugins/**"
+      ],
+      "review": [
+        "adapter-isolation"
+      ],
+      "tests": [
+        "adapter-protocol"
+      ]
+    },
+    {
+      "id": "governance-config",
+      "patterns": [
+        "config/**",
+        "**/AGENTS.md",
+        ".github/**",
+        "src/*policy.ts",
+        "src/rule-index.ts",
+        "src/candidate-verifier.ts",
+        "scripts/verify-*.mjs"
+      ],
+      "review": [
+        "policy-integrity"
+      ],
+      "tests": [
+        "policy-regression"
+      ]
+    }
+  ]
+}

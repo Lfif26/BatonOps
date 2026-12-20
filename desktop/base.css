@@ -1,0 +1,31 @@
+*, *::before, *::after { box-sizing: border-box; }
+html { font: var(--ao-fw-regular) var(--ao-fs-body)/var(--ao-lh-body) var(--ao-font-sans); color: var(--ao-text-primary); background: var(--ao-bg-canvas); text-rendering: optimizeLegibility; }
+body { margin: 0; }
+h1, h2, h3, h4, p, ol, ul, dl, dd, figure { margin: 0; }
+ol, ul { padding: 0; list-style: none; }
+button, input, select, textarea { font: inherit; color: inherit; }
+code, kbd, samp, .ao-mono { font-family: var(--ao-font-mono); font-size: 0.923em; font-variant-ligatures: none; line-height: inherit; }
+.ao-num { font-variant-numeric: tabular-nums; }
+:focus { outline: none; }
+:focus-visible { outline: var(--ao-focus-w) solid var(--ao-focus-ring); outline-offset: var(--ao-focus-offset); }
+[hidden] { display: none !important; }
+/* 主题切换的那一帧关闭过渡，避免整页颜色渐变（第 7 章：主题切换不属于需要动效的状态变化） */
+[data-no-transition] *, [data-no-transition] *::before, [data-no-transition] *::after { transition: none !important; }
+a.ao-btn { text-decoration: none; }
+
+@keyframes ao-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--_dot) 55%, transparent); } 70% { box-shadow: 0 0 0 var(--ao-space-1-5) transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes ao-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+@keyframes ao-flow { to { stroke-dashoffset: -12; } }
+@keyframes ao-spin { to { transform: rotate(360deg); } }
+@keyframes ao-shimmer { from { background-position: 150% 0; } to { background-position: -50% 0; } }
+
+html { color-scheme: light; }
+html[data-theme="dark"] { color-scheme: dark; }
+:where(#baton-project-topbar, #workbench, #onboarding-window, #project-notices, #ao-inbox-drawer) {
+  font: var(--ao-fw-regular) var(--ao-fs-body)/var(--ao-lh-body) var(--ao-font-sans);
+  color: var(--ao-text-primary);
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
+  :is(.ob-step__btn[aria-selected="true"], .ob-recent-item[aria-checked="true"], .ob-project-pill[aria-expanded="true"]) { border-color: Highlight; }
+}

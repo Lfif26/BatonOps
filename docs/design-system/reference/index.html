@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>调度 Design System · 视觉样例 v1.0</title>
+  <!-- 与桌面端一致：无内联样式、无内联脚本、无外部资源（CSP: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'） -->
+  <link rel="stylesheet" href="../../../desktop/tokens.css">
+  <link rel="stylesheet" href="reference.css">
+  <script defer src="reference.js"></script>
+</head>
+<body>
+<header class="ref-header">
+  <span class="ao-brand"><span class="ao-brand__mark"><i data-icon="layers"></i></span><h1>调度 Design System · 视觉样例</h1></span>
+  <nav aria-label="样例目录">
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#shell">壳层</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#color">色彩</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#type">排版</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#buttons">按钮</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#badges">徽章</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#data">额度</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#forms">表单与浮层</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#diff">差异与时间线</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#feedback">反馈</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#graph-a">图谱 A</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#graph-b">图谱 B</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#graph-c">图谱 C</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#motion">动效</a>
+  </nav>
+  <div class="ao-seg" role="radiogroup" aria-label="主题" id="theme-seg">
+    <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-theme-value="light"><i data-icon="sun"></i>浅色</button>
+    <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-theme-value="dark"><i data-icon="moon"></i>深色</button>
+  </div>
+  <button type="button" class="ao-chip-btn" id="motion-toggle" aria-pressed="false" title="模拟系统「减少动画」">减少动画</button>
+</header>
+
+<main class="ref-page">
+
+<!-- ================= 1. 壳层黄金样例 ================= -->
+<section class="ref-section" id="shell">
+  <header><h2 class="ao-text-page">1 · 桌面壳层（工作台黄金样例屏）</h2>
+    <p>Topbar 44 · Banner Stack · Sidebar 224/52 · Queue 336 ┃ Inspector · Statusbar 24。点击左上角折叠按钮可切换 Sidebar；队列卡片可用 J / K 或方向键移动。</p></header>
+  <div class="ref-scroll">
+  <div class="ref-shell" id="shell-demo">
+    <header class="ao-topbar">
+      <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" id="sidebar-toggle" aria-label="折叠侧栏 ([)" aria-expanded="true"><i data-icon="sidebar"></i></button>
+      <span class="ao-brand"><span class="ao-brand__mark"><i data-icon="layers"></i></span>调度</span>
+      <button type="button" class="ao-project-switch" aria-haspopup="menu"><strong>batonops-demo</strong><code class="ao-text-meta">D:\projects\batonops-demo</code><i data-icon="chevron-down"></i></button>
+      <span class="ao-topbar__spacer"></span>
+      <span class="ao-conn" id="connection" role="status">已连接</span>
+      <button type="button" class="ao-chip-btn" aria-haspopup="menu"><span class="ao-status" data-status="running"><span class="ao-status__dot"></span>总控运行中</span>codex·gpt-6.2<i data-icon="external"></i></button>
+      <button type="button" class="ao-btn ao-btn--ghost" data-size="sm"><i data-icon="search"></i>搜索与命令<kbd>Ctrl K</kbd></button>
+      <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon ao-inbox-btn" data-size="sm" id="approvals" aria-label="待你审批，3 条" data-open="drawer-demo"><i data-icon="bell"></i><span class="ao-count" data-tone="amber">3</span></button>
+      <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" id="new-window" aria-label="新窗口"><i data-icon="window"></i></button>
+    </header>
+    <div class="ao-banner-stack">
+      <div class="ao-banner" data-tone="warning" id="drain"><i data-icon="hourglass"></i>
+        <div class="ao-banner__text"><strong>收尾排空中</strong><span class="ao-text-meta ao-num">4/7 个 Worker 已退出 · 不再派发新任务</span><span class="ao-banner__progress" data-pct="57"></span></div>
+        <div class="ao-banner__actions"><button type="button" class="ao-btn" data-size="sm" id="cancel-drain">取消收尾并恢复派发</button></div></div>
+    </div>
+    <nav class="ao-sidebar" aria-label="主导航">
+      <button type="button" class="ao-nav__item" aria-current="page"><i data-icon="layout"></i><span class="ao-nav__label">工作台</span><span class="ao-count" data-tone="amber">3</span></button>
+      <div class="ao-nav__group">图谱</div>
+      <button type="button" class="ao-nav__item" id="dependencies"><i data-icon="share-2"></i><span class="ao-nav__label">任务依赖</span></button>
+      <button type="button" class="ao-nav__item" id="architecture"><i data-icon="cpu"></i><span class="ao-nav__label">调度编排</span></button>
+      <button type="button" class="ao-nav__item"><i data-icon="package"></i><span class="ao-nav__label">业务架构</span></button>
+      <div class="ao-nav__group">交付</div>
+      <button type="button" class="ao-nav__item" id="milestones"><i data-icon="flag"></i><span class="ao-nav__label">里程碑</span></button>
+      <button type="button" class="ao-nav__item" id="assurance"><i data-icon="shield-check"></i><span class="ao-nav__label">验收与集成</span><span class="ao-count" data-tone="accent">2</span></button>
+      <button type="button" class="ao-nav__item" id="worktrees"><i data-icon="git-branch"></i><span class="ao-nav__label">工作树</span></button>
+      <div class="ao-nav__group">运行</div>
+      <button type="button" class="ao-nav__item" id="supervisor-panel"><i data-icon="users"></i><span class="ao-nav__label">项目总控</span></button>
+      <button type="button" class="ao-nav__item" id="watchdog"><i data-icon="activity"></i><span class="ao-nav__label">Watchdog 诊断</span><span class="ao-count" data-tone="red">1</span></button>
+      <button type="button" class="ao-nav__item" id="runtime-policy"><i data-icon="gauge"></i><span class="ao-nav__label">运行与额度</span></button>
+      <div class="ao-nav__group">知识</div>
+      <button type="button" class="ao-nav__item" id="documents"><i data-icon="book"></i><span class="ao-nav__label">项目文档</span></button>
+      <button type="button" class="ao-nav__item" id="advisor"><i data-icon="message"></i><span class="ao-nav__label">外部 AI 咨询</span></button>
+      <div class="ao-nav__sep ao-nav__push"></div>
+      <button type="button" class="ao-nav__item" id="profiles"><i data-icon="settings"></i><span class="ao-nav__label">角色与执行配置</span></button>
+    </nav>
+    <div class="ao-main">
+      <div class="ao-metrics" id="metrics" aria-label="项目概览">
+        <button type="button" class="ao-metric" data-tone="accent"><span class="ao-metric__label">项目阶段</span><strong class="ao-metric__value">M10 交付提速</strong></button>
+        <button type="button" class="ao-metric"><span class="ao-metric__label">活动 Worker</span><strong class="ao-metric__value">3</strong></button>
+        <button type="button" class="ao-metric" data-tone="amber"><span class="ao-metric__label">待审批</span><strong class="ao-metric__value">3</strong></button>
+        <button type="button" class="ao-metric" data-tone="violet"><span class="ao-metric__label">待验收</span><strong class="ao-metric__value">2</strong></button>
+        <button type="button" class="ao-metric" data-tone="red"><span class="ao-metric__label">受阻 / 失败</span><strong class="ao-metric__value">2</strong></button>
+      </div>
+      <div class="ao-workspace">
+        <section class="ao-panel" aria-label="任务队列">
+          <header class="ao-panel__head"><h2>任务 <small id="count">11</small></h2>
+            <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" aria-label="依赖邻域"><i data-icon="share-2"></i></button>
+            <button type="button" class="ao-btn ao-btn--primary" data-size="sm" id="create"><i data-icon="plus"></i>新建任务</button></header>
+          <div class="ao-search"><i data-icon="search"></i><input class="ao-input" type="search" placeholder="搜索标题、#T- 编号、@harness" aria-label="搜索任务"><kbd>/</kbd></div>
+          <div class="ao-filters">
+            <button type="button" class="ao-chip-btn" id="review-only" aria-pressed="false">待验收 <span class="ao-count">2</span></button>
+            <button type="button" class="ao-chip-btn" aria-pressed="true">待审批 <span class="ao-count" data-tone="amber">3</span></button>
+            <button type="button" class="ao-chip-btn" aria-pressed="false">运行中</button>
+            <button type="button" class="ao-chip-btn" aria-pressed="false">受阻 / 失败</button>
+            <button type="button" class="ao-chip-btn" aria-pressed="false"><i data-icon="bolt" data-size="xs"></i>快速</button>
+          </div>
+          <div class="ao-panel__body"><div class="ao-tasklist" id="task-list" aria-label="任务列表"></div></div>
+        </section>
+        <div class="ao-splitter" role="separator" aria-orientation="vertical" aria-label="调整队列宽度" tabindex="0"></div>
+        <section class="ao-panel" aria-label="任务与 Worker 详情" id="detail">
+          <div class="ao-inspector-head">
+            <div class="ao-inspector-head__title"><h2 class="ao-text-page">接入异步 Git 检出与取消</h2><button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" aria-label="更多"><i data-icon="more"></i></button></div>
+            <div class="ao-factline">
+              <span class="ao-status" data-status="approval"><span class="ao-status__dot"></span>待审批</span>
+              <span class="ao-mode" data-mode="fast"><i data-icon="bolt"></i>快速</span>
+              <span class="ao-tag">codex·gpt-6.2 · high</span>
+              <span class="ao-fact"><code>T-demo-16</code><button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" aria-label="复制任务 ID"><i data-icon="copy" data-size="xs"></i></button></span>
+              <span class="ao-fact"><i data-icon="git-branch" data-size="xs"></i><code>ao/T-demo-16</code></span>
+              <span class="ao-fact">基线 <code>a000005</code></span>
+            </div>
+            <div class="ao-factline"><span>父任务 <a class="ao-link" href="#shell">M09 首版场景联合验收 <i data-icon="chevron-right" data-size="xs"></i></a></span>
+              <a class="ao-link" href="#shell">原生会话 <i data-icon="external" data-size="xs"></i></a>
+              <span class="ao-fact">工作树 <code>.ao/worktrees/T-demo-16</code></span></div>
+          </div>
+          <div class="ao-actionbar" role="toolbar" aria-label="交付操作">
+            <button type="button" class="ao-btn ao-btn--primary" data-open="drawer-demo"><i data-icon="hand"></i>处理审批</button>
+            <button type="button" class="ao-btn"><i data-icon="external"></i>打开原生会话</button>
+            <button type="button" class="ao-btn ao-btn--ghost"><i data-icon="pause"></i>暂停</button>
+            <span class="ao-actionbar__spacer"></span>
+            <span class="ao-text-meta ao-num">已运行 12m 05s</span>
+            <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" aria-label="更多操作"><i data-icon="more"></i></button>
+          </div>
+          <ol class="ao-pipeline" aria-label="交付流程">
+            <li class="ao-pipeline__step" data-state="active" aria-current="step"><span class="ao-pipeline__node"><i data-icon="spinner" data-spin></i></span>开发</li>
+            <li class="ao-pipeline__step" data-state="skipped"><span class="ao-pipeline__node"><i data-icon="bolt"></i></span>代码审查 · 快速模式自动核验</li>
+            <li class="ao-pipeline__step" data-state="pending"><span class="ao-pipeline__node"></span>Git 集成</li>
+            <li class="ao-pipeline__step" data-state="pending"><span class="ao-pipeline__node"></span>文档更新</li>
+          </ol>
+          <div class="ao-tabs" role="tablist" aria-label="详情">
+            <button type="button" class="ao-tab" role="tab" aria-selected="false">概览</button>
+            <button type="button" class="ao-tab" role="tab" aria-selected="true">时间线 <span class="ao-count" data-tone="amber">1</span></button>
+            <button type="button" class="ao-tab" role="tab" aria-selected="false">差异</button>
+            <button type="button" class="ao-tab" role="tab" aria-selected="false">运行历史 <span class="ao-count">3</span></button>
+            <button type="button" class="ao-tab" role="tab" aria-selected="false">交接与证据</button>
+          </div>
+          <div class="ao-panel__body"><div class="ref-card" data-flat>
+            <ol class="timeline ao-timeline" aria-label="任务时间线" data-slot="timeline"></ol>
+          </div></div>
+        </section>
+      </div>
+    </div>
+    <footer class="ao-statusbar"><span>同步于 <span class="ao-num">1.2s</span> 前</span><span>main@<code>a000001</code></span><span>活动 Worker <span class="ao-num">3/6</span></span><span>收尾：进行中</span><span class="ao-topbar__spacer"></span><span>v0.1.2</span></footer>
+  </div>
+  </div>
+</section>
+
+<!-- ================= 2. 色彩 ================= -->
+<section class="ref-section" id="color">
+  <header><h2 class="ao-text-page">2 · 色彩系统</h2><p>色块读取当前主题下 Token 的计算值。切换右上角主题对照 Light / Dark。Primitive 层不在此展示：组件禁止直接引用。</p></header>
+  <div class="ref-grid ref-grid--2">
+    <div class="ref-card"><h3>Surface · Border · Text · Accent</h3><div class="ref-swatches" data-swatches="--ao-bg-canvas --ao-bg-surface-1 --ao-bg-surface-2 --ao-bg-surface-3 --ao-bg-sunken --ao-bg-selected --ao-border-hairline --ao-border-default --ao-border-strong --ao-border-input --ao-text-primary --ao-text-secondary --ao-text-muted --ao-text-disabled --ao-accent-solid --ao-accent-fg --ao-accent-subtle --ao-focus-ring"></div></div>
+    <div class="ref-card"><h3>任务状态 · solid</h3><div class="ref-swatches" data-swatches="--ao-status-queued-solid --ao-status-waiting-solid --ao-status-running-solid --ao-status-external-solid --ao-status-approval-solid --ao-status-review-solid --ao-status-done-solid --ao-status-failed-solid --ao-status-blocked-solid --ao-status-paused-solid --ao-status-lost-solid --ao-quota-unknown"></div></div>
+    <div class="ref-card"><h3>Diff · 额度 · 模式</h3><div class="ref-swatches" data-swatches="--ao-diff-add-bg --ao-diff-add-word-bg --ao-diff-del-bg --ao-diff-del-word-bg --ao-diff-hunk-bg --ao-quota-safe --ao-quota-warn --ao-quota-exhausted --ao-mode-fast-bg --ao-mode-standard-border"></div></div>
+    <div class="ref-card"><h3>业务架构类别色（图谱 C，非状态）</h3><div class="ref-swatches" data-swatches="--ao-cat-1 --ao-cat-2 --ao-cat-3 --ao-cat-4 --ao-cat-5 --ao-cat-6 --ao-cat-7 --ao-cat-8"></div></div>
+  </div>
+</section>
+
+<!-- ================= 3. 排版 ================= -->
+<section class="ref-section" id="type">
+  <header><h2 class="ao-text-page">3 · 排版阶梯</h2><p>拉丁字符由 Segoe UI 渲染，汉字回退到 Microsoft YaHei UI；等宽字体为 Cascadia Mono / Consolas。汉字最小 12px。</p></header>
+  <div class="ref-card ref-type">
+    <span class="ao-text-meta">Display 24/32</span><span class="ao-text-display">7 / 11 里程碑已验收</span>
+    <span class="ao-text-meta">Page Title 18/26</span><span class="ao-text-page">Watchdog 诊断</span>
+    <span class="ao-text-meta">Section 15/22</span><span class="ao-text-section">验收依据与关联合入</span>
+    <span class="ao-text-meta">Card Title 13/20</span><span class="ao-text-card">接入异步 Git 检出与取消</span>
+    <span class="ao-text-meta">Body 13/20</span><span class="ao-text-body">Worker 在独立工作树中完成改动，等待质量角色复核后由 Git 集成角色合入 main。</span>
+    <span class="ao-text-meta">UI Control 13/20 · 500</span><span class="ao-text-control">派发 · 补充指令 · 换配置接力</span>
+    <span class="ao-text-meta">Meta 12/18</span><span class="ao-text-meta">codex·gpt-6.2 · Run #3 · 2 分钟前</span>
+    <span class="ao-text-meta">Code / SHA 12/18</span><span class="ao-text-code">git switch -c ao/T-demo-16 a000005 · .ao/worktrees/T-demo-16</span>
+    <span class="ao-text-meta">混排基线</span><span class="ref-mono-sample">在 <code>src/git.ts</code> 第 <span class="ao-num">120</span> 行把 <code>checkout()</code> 改为异步，耗时 <span class="ao-num">03:12</span>，费用 <span class="ao-num">$0.42</span></span>
+  </div>
+</section>
+
+<!-- ================= 5.1 按钮 ================= -->
+<section class="ref-section" id="buttons">
+  <header><h2 class="ao-text-page">5.1 · 按钮</h2><p>每列一种交互态，用 data-demo 静态模拟 Hover / Active / Focus。Loading 使用 aria-busy，Stale 使用 aria-disabled + data-state="stale"。</p></header>
+  <div class="ref-card ref-scroll"><div class="ref-matrix" id="btn-matrix"></div></div>
+  <div class="ref-grid">
+    <div class="ref-card"><h3>尺寸 xs / sm / md / lg</h3><div class="ref-row">
+      <button type="button" class="ao-btn" data-size="xs">超小 20</button><button type="button" class="ao-btn" data-size="sm">小 24</button><button type="button" class="ao-btn">默认 28</button><button type="button" class="ao-btn ao-btn--primary" data-size="lg">大 32</button></div></div>
+    <div class="ref-card"><h3>Icon Button · Split Action</h3><div class="ref-row">
+      <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" aria-label="复制"><i data-icon="copy"></i></button>
+      <button type="button" class="ao-btn ao-btn--icon" aria-label="筛选"><i data-icon="filter"></i></button>
+      <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" aria-label="新窗口"><i data-icon="window"></i></button>
+      <div class="ao-split" role="group" aria-label="合入操作">
+        <button type="button" class="ao-btn ao-btn--primary ao-split__main" data-open="dialog-demo"><i data-icon="git-merge"></i>一键合入</button>
+        <button type="button" class="ao-btn ao-btn--primary ao-split__menu" aria-haspopup="menu" aria-label="更多合入方式"><i data-icon="chevron-down"></i></button>
+      </div></div></div>
+  </div>
+</section>
+
+<!-- ================= 5.2 徽章 ================= -->
+<section class="ref-section" id="badges">
+  <header><h2 class="ao-text-page">5.2 · 状态徽章与微标签</h2><p>状态用 4px 方角标签，计数用胶囊形。运行中脉冲，待审批呼吸；空心点表示尚未开始或已结束。</p></header>
+  <div class="ref-grid ref-grid--2">
+    <div class="ref-card"><h3>Status Pill · 任务 / 运行状态</h3><div class="ref-row" id="status-row"></div></div>
+    <div class="ref-card"><h3>Mode Badge · Harness Tag · Count</h3><div class="ref-row">
+      <span class="ao-mode" data-mode="fast"><i data-icon="bolt"></i>快速</span>
+      <span class="ao-mode" data-mode="standard"><i data-icon="shield-check"></i>标准</span>
+      <span class="ao-tag">codex·gpt-6.2</span><span class="ao-tag">deepseek·v4</span><span class="ao-tag">gemini·3-pro</span>
+      <span class="ao-tag" data-tone="amber" data-font="sans">工作区可写</span><span class="ao-tag" data-font="sans">只读</span>
+      <span class="ao-tag" data-tone="accent" data-font="sans"><i data-icon="shield-check" data-size="xs"></i>帮我批准 auto_review</span>
+      <span class="ao-count">7</span><span class="ao-count" data-tone="amber">3</span><span class="ao-count" data-tone="red">99+</span><span class="ao-count" data-tone="accent">2</span></div></div>
+    <div class="ref-card"><h3>Watchdog 微观状态</h3><div class="ref-row">
+      <span class="ao-wd-chip" data-wd="checkout"><i data-icon="spinner" data-spin></i>检出中 <code>ao/T-6abb</code></span>
+      <span class="ao-wd-chip" data-wd="thinking"><i data-icon="sparkle"></i>思考中<span class="ao-wd-chip__dots">…</span></span>
+      <span class="ao-wd-chip" data-wd="tool"><i data-icon="terminal"></i>调用工具 <code>rg</code><time class="ao-num">· 14s</time></span>
+      <span class="ao-wd-chip" data-wd="approval"><i data-icon="hand"></i>待审批</span>
+      <span class="ao-wd-chip" data-wd="silent"><i data-icon="eye"></i>静默观察 <time class="ao-num">· 4m</time></span>
+      <span class="ao-wd-chip" data-wd="lost"><i data-icon="plug-off"></i>失联 · 可恢复 <button type="button" class="ao-btn" data-size="xs">恢复</button></span>
+      <span class="ao-wd-chip" data-wd="quota"><i data-icon="gauge"></i>额度受限 <time class="ao-num">· 18m 后重置</time></span></div></div>
+    <div class="ref-card"><h3>任务卡（父子 / 待审批 / 选中 / 快速与标准）</h3><div class="ao-tasklist" id="task-sample"></div></div>
+  </div>
+</section>
+
+<!-- ================= 5.4 额度 ================= -->
+<section class="ref-section" id="data">
+  <header><h2 class="ao-text-page">5.4 · 额度进度条与预算</h2><p>安全 &lt;70% · 预警 70–90% · 耗尽 ≥90% · 未知（斜纹 + 原因，不显示 0%）。黑色竖线为费用预算警戒线。</p></header>
+  <div class="ref-grid">
+    <div class="ref-card ao-quota" data-level="safe" data-pct="38"><div class="ao-quota__head"><span class="ao-quota__name">DeepSeek · 日额度</span><span class="ao-quota__value">38%</span></div>
+      <div class="ao-quota__track" role="progressbar" aria-valuenow="38" aria-valuemin="0" aria-valuemax="100" aria-valuetext="已用 38%，正常"><span class="ao-quota__fill"></span></div>
+      <div class="ao-quota__foot ao-text-meta"><span class="ao-quota__state">正常</span><span class="ao-num">9h 40m 后重置</span></div></div>
+    <div class="ref-card ao-quota" data-level="warn" data-pct="78"><div class="ao-quota__head"><span class="ao-quota__name">Codex · 5h 窗口</span><span class="ao-quota__value">78%</span></div>
+      <div class="ao-quota__track" role="progressbar" aria-valuenow="78" aria-valuemin="0" aria-valuemax="100" aria-valuetext="已用 78%，预警"><span class="ao-quota__fill"></span></div>
+      <div class="ao-quota__foot ao-text-meta"><span class="ao-quota__state"><i data-icon="alert-triangle" data-size="xs"></i>预警</span><span class="ao-num">2h 14m 后重置</span></div></div>
+    <div class="ref-card ao-quota" data-level="exhausted" data-pct="100"><div class="ao-quota__head"><span class="ao-quota__name">Gemini · 每分钟请求</span><span class="ao-quota__value">100%</span></div>
+      <div class="ao-quota__track" role="progressbar" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" aria-valuetext="已用 100%，受限"><span class="ao-quota__fill"></span></div>
+      <div class="ao-quota__foot ao-text-meta"><span class="ao-quota__state"><i data-icon="gauge" data-size="xs"></i>受限</span><span class="ao-num">0m 42s 后重置</span></div></div>
+    <div class="ref-card ao-quota" data-level="unknown"><div class="ao-quota__head"><span class="ao-quota__name">OpenCodex · 周额度</span><span class="ao-quota__value">—</span></div>
+      <div class="ao-quota__track" role="progressbar" aria-valuetext="未知：Harness 未上报额度"><span class="ao-quota__fill"></span></div>
+      <div class="ao-quota__foot ao-text-meta"><span class="ao-quota__state"><i data-icon="help-circle" data-size="xs"></i>未知 · Harness 未上报额度</span><span>—</span></div></div>
+    <div class="ref-card ao-quota" data-level="warn" data-pct="72" data-budget="80"><div class="ao-quota__head"><span class="ao-quota__name">本月费用预算</span><span class="ao-quota__value ao-num">$14.40 / $20.00</span></div>
+      <div class="ao-quota__track" role="progressbar" aria-valuenow="72" aria-valuemin="0" aria-valuemax="100" aria-valuetext="已用 72%，警戒线 80%"><span class="ao-quota__fill"></span><span class="ao-quota__budget" title="警戒线 $16.00"></span></div>
+      <div class="ao-quota__foot ao-text-meta"><span class="ao-quota__state">警戒线 80%</span><span class="ao-num">剩余 12 天</span></div></div>
+  </div>
+</section>
+
+<!-- ================= 5.5 表单与浮层 ================= -->
+<section class="ref-section" id="forms">
+  <header><h2 class="ao-text-page">5.5 · 表单、过期冲突、抽屉与弹窗</h2><p>Drawer 和 Dialog 都用 showModal() 打开（浏览器 Top Layer），进入和退出用 @starting-style 过渡。</p></header>
+  <div class="ref-grid ref-grid--2">
+    <div class="ref-card">
+      <h3>任务表单</h3>
+      <div class="ao-banner" data-tone="stale" role="alert"><i data-icon="clock"></i>
+        <div class="ao-banner__text"><strong>这张工单已在别处更新</strong><span class="ao-text-meta">你打开时是 rev <code>17</code>，现在是 <code>19</code>（12s 前，项目总控）</span></div>
+        <div class="ao-banner__actions"><button type="button" class="ao-btn" data-size="sm">查看变更</button><button type="button" class="ao-btn ao-btn--primary" data-size="sm">载入最新并保留输入</button></div></div>
+      <div>
+        <label class="ao-field"><span class="ao-field__label">标题<abbr title="必填">*</abbr></span><input class="ao-input" value="接入异步 Git 检出与取消"></label>
+        <label class="ao-field"><span class="ao-field__label">验收条件</span><textarea class="ao-input" aria-invalid="true" aria-describedby="err-acc" placeholder="写清可验证的完成标准"></textarea>
+          <span class="ao-field__error" id="err-acc" role="alert"><i data-icon="alert-circle" data-size="xs"></i>至少写一条可验证的验收条件</span></label>
+        <label class="ao-field"><span class="ao-field__label">执行配置</span><span class="ao-select-wrap"><select class="ao-select"><option>codex-62 · gpt-6.2 · high</option><option>deepseek · v4</option></select><i data-icon="chevron-down"></i></span>
+          <span class="ao-field__hint">权限上限：工作区可写</span></label>
+        <div class="ao-field"><span class="ao-field__label">交付模式</span>
+          <div class="ao-seg" role="radiogroup" aria-label="交付模式" data-seg>
+            <button type="button" class="ao-seg__item" role="radio" aria-checked="false"><i data-icon="bolt" data-size="xs"></i>快速</button>
+            <button type="button" class="ao-seg__item" role="radio" aria-checked="true"><i data-icon="shield-check" data-size="xs"></i>标准</button>
+            <button type="button" class="ao-seg__item" role="radio" aria-checked="false">跟随项目</button></div></div>
+        <div class="ao-field"><span class="ao-field__label">选项</span>
+          <div class="ref-row"><button type="button" class="ao-toggle" role="switch" aria-checked="true" aria-label="完成后自动送审"></button><span>完成后自动送审</span>
+            <button type="button" class="ao-toggle" role="switch" aria-checked="false" aria-label="允许 Git 集成"></button><span>允许 Git 集成</span>
+            <button type="button" class="ao-toggle" role="switch" aria-checked="false" disabled aria-label="远端推送"></button><span class="ao-text-meta">远端推送（权限上限不允许）</span></div></div>
+      </div>
+    </div>
+    <div class="ref-card">
+      <h3>浮层</h3>
+      <div class="ref-row">
+        <button type="button" class="ao-btn" data-open="drawer-demo"><i data-icon="bell"></i>打开审批收件箱 Drawer</button>
+        <button type="button" class="ao-btn ao-btn--danger" data-open="dialog-demo"><i data-icon="git-merge"></i>打开合入确认 Dialog</button>
+        <button type="button" class="ao-btn" id="toast-demo">触发 Toast</button>
+      </div>
+      <p class="ref-note">叠放规则：Drawer 上面只能再开 Dialog；Dialog 内需要二次确认时用行内确认。Esc 只关最上层，关闭后焦点回到触发按钮。</p>
+      <div class="ao-empty"><i data-icon="cursor" data-size="md"></i><p class="ao-empty__title">选择左侧任务查看详情</p><p class="ao-empty__text">快捷键 <kbd>J</kbd> / <kbd>K</kbd> 切换</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 5.6 差异与时间线 ================= -->
+<section class="ref-section" id="diff">
+  <header><h2 class="ao-text-page">5.6 · 差异块与结构化时间线</h2><p>Diff 区域没有任何动效；增删行在颜色之外保留 + / − 前缀。时间线默认只显示重点事件，状态切换类噪音需要切换到「全部」才显示。</p></header>
+  <div class="ref-grid ref-grid--2">
+    <section class="ao-diff" aria-label="差异：src/git.ts">
+      <header class="ao-diff__file"><button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" aria-expanded="true" aria-label="折叠文件"><i data-icon="chevron-down"></i></button>
+        <span class="ao-diff__path ao-mono">src/<strong>git.ts</strong></span><span class="ao-num ao-text-meta"><span class="ao-diff__add">+3</span> <span class="ao-diff__del">−1</span></span>
+        <button type="button" class="ao-btn ao-btn--ghost" data-size="sm"><i data-icon="copy" data-size="xs"></i>复制路径</button></header>
+      <div class="ao-diff__scroll"><table class="ao-diff__table">
+        <tr class="ao-diff__hunk"><td colspan="3">@@ -120,4 +120,6 @@ export async function checkout(ref)</td></tr>
+        <tr data-kind="ctx"><td class="ao-diff__ln">120</td><td class="ao-diff__ln">120</td><td class="ao-diff__code"><span class="ao-diff__sign"> </span>  const tree = await prepareTree(ref)</td></tr>
+        <tr data-kind="del"><td class="ao-diff__ln">121</td><td class="ao-diff__ln"></td><td class="ao-diff__code"><span class="ao-diff__sign">-</span>  await <mark>git.checkout</mark>(tree, ref)</td></tr>
+        <tr data-kind="add"><td class="ao-diff__ln"></td><td class="ao-diff__ln">121</td><td class="ao-diff__code"><span class="ao-diff__sign">+</span>  const signal = <mark>cancelToken</mark>(taskId)</td></tr>
+        <tr data-kind="add"><td class="ao-diff__ln"></td><td class="ao-diff__ln">122</td><td class="ao-diff__code"><span class="ao-diff__sign">+</span>  await <mark>checkoutAsync</mark>(tree, ref, { signal })</td></tr>
+        <tr data-kind="add"><td class="ao-diff__ln"></td><td class="ao-diff__ln">123</td><td class="ao-diff__code"><span class="ao-diff__sign">+</span>  emit('checkout.done', { taskId, ref })</td></tr>
+        <tr data-kind="ctx"><td class="ao-diff__ln">122</td><td class="ao-diff__ln">124</td><td class="ao-diff__code"><span class="ao-diff__sign"> </span>  return tree</td></tr>
+      </table></div>
+    </section>
+    <div class="ref-card"><div class="ref-row"><div class="ao-seg" role="radiogroup" aria-label="时间线范围" data-seg><button type="button" class="ao-seg__item" role="radio" aria-checked="true">重点</button><button type="button" class="ao-seg__item" role="radio" aria-checked="false">全部</button></div><span class="ao-text-meta">已过滤 37 条状态与用量噪音</span></div>
+      <ol class="timeline ao-timeline" aria-label="任务时间线" data-slot="timeline"></ol></div>
+  </div>
+</section>
+
+<!-- ================= 5.7 反馈 ================= -->
+<section class="ref-section" id="feedback">
+  <header><h2 class="ao-text-page">5.7 · Banner、Toast、空态与骨架屏</h2><p>骨架屏只用于首次加载；1.5s 快照刷新时保留旧数据，不再出现骨架屏。</p></header>
+  <div class="ref-grid ref-grid--2">
+    <div class="ref-card">
+      <div class="ao-banner ao-banner--inline" data-tone="danger" id="problem"><i data-icon="alert-octagon"></i><div class="ao-banner__text"><strong>本地调度服务已断开</strong><span class="ao-text-meta">正在重试（第 3 次）· 变更类操作已暂停</span></div><div class="ao-banner__actions"><button type="button" class="ao-btn" data-size="sm">立即重试</button></div></div>
+      <div class="ao-banner ao-banner--inline" data-tone="warning"><i data-icon="alert-triangle"></i><div class="ao-banner__text"><strong>Codex 5h 额度已用 92%</strong><span class="ao-text-meta">新派发将自动选择其他执行配置</span></div></div>
+      <div class="ao-banner ao-banner--inline" data-tone="info"><i data-icon="info"></i><div class="ao-banner__text">此窗口为只读副本，编辑请回到主窗口。</div><div class="ao-banner__actions"><button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" aria-label="关闭"><i data-icon="x"></i></button></div></div>
+      <div class="ao-toast-region"><div class="ao-toast" data-tone="success"><i data-icon="check-circle"></i><span class="ao-toast__text">已派发 T-demo-17</span><button type="button" class="ao-btn ao-btn--ghost" data-size="sm">查看</button></div>
+        <div class="ao-toast" data-tone="danger"><i data-icon="x-circle"></i><span class="ao-toast__text">合入失败：main 已前进，请重新检出</span><button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" aria-label="关闭"><i data-icon="x"></i></button></div></div>
+    </div>
+    <div class="ref-card">
+      <div class="ao-empty"><i data-icon="list" data-size="md"></i><p class="ao-empty__title">还没有任务</p><p class="ao-empty__text">新建一个任务，或让项目总控帮你拆解需求</p><button type="button" class="ao-btn ao-btn--primary"><i data-icon="plus"></i>新建任务</button></div>
+      <div aria-busy="true" aria-label="正在加载任务">
+        <div class="ao-skeleton-card"><span class="ao-skeleton" data-w="60"></span><span class="ao-skeleton-card__meta"><span class="ao-skeleton" data-w="14"></span><span class="ao-skeleton" data-w="14"></span><span class="ao-skeleton" data-w="20"></span></span></div>
+        <div class="ao-skeleton-card"><span class="ao-skeleton" data-w="60"></span><span class="ao-skeleton-card__meta"><span class="ao-skeleton" data-w="14"></span><span class="ao-skeleton" data-w="20"></span></span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 6. 图谱 ================= -->
+<section class="ref-section" id="graph-a">
+  <header><h2 class="ao-text-page">6.3 · 图谱 A · 任务依赖 DAG</h2><p>从左到右分层；左侧 3px 状态色条；水平贝塞尔连线，线色表示依赖是否满足；粗青线为关键路径。悬停节点会高亮全部祖先和后代；点击节点后可用方向键遍历（← → 上下游，↑ ↓ 同层），+ / − / 0 缩放。</p></header>
+  <div class="ao-graph" data-graph="dag" id="graph-dag" role="group" aria-label="任务依赖图"></div>
+</section>
+<section class="ref-section" id="graph-b">
+  <header><h2 class="ao-text-page">6.4 · 图谱 B · 调度角色编排</h2><p>从上到下三层加底部深色核心总线；顶部 4px 角色头条；正交折线；负载用分段条表示。停用的角色是虚线框，Watchdog 用点线侧挂观察。</p></header>
+  <div class="ao-graph" data-graph="roles" id="graph-roles" role="group" aria-label="调度角色编排图"></div>
+</section>
+<section class="ref-section" id="graph-c">
+  <header><h2 class="ao-text-page">6.5 · 图谱 C · 业务软件架构</h2><p>泳道分层；左侧类别色块表示模块类型（不是状态）；底部 4px 条显示工单状态分布。连线线型表示关系：调用实线、数据长虚线、事件点线。证据缺失的模块用虚线框并标「未知」。</p></header>
+  <div class="ao-graph" data-graph="biz" id="graph-biz" role="group" aria-label="业务软件架构图"></div>
+</section>
+
+<!-- ================= 7. 动效 ================= -->
+<section class="ref-section" id="motion">
+  <header><h2 class="ao-text-page">7 · 动效样例</h2><p>打开右上角「减少动画」，可以看到 Token 统一降级后的效果：循环动画停止，位移归零，只保留 80ms 淡入淡出。</p></header>
+  <div class="ref-motion">
+    <div class="ref-card"><div class="ref-motion__demo"><span class="ao-status" data-status="running"><span class="ao-status__dot"></span>运行中 · 脉冲 2000ms</span></div></div>
+    <div class="ref-card"><div class="ref-motion__demo"><span class="ao-status" data-status="approval"><span class="ao-status__dot"></span>待审批 · 呼吸 1600ms</span></div></div>
+    <div class="ref-card"><div class="ref-motion__demo"><svg class="ref-flow" viewBox="0 0 200 24" aria-label="活跃连线流动 1200ms"><path class="ao-edge" data-state="active" d="M4 12 H196"/></svg></div></div>
+    <div class="ref-card"><div class="ref-motion__demo"><button type="button" class="ao-btn" aria-busy="true"><i data-icon="spinner" data-spin></i>正在派发</button></div></div>
+    <div class="ref-card"><div class="ref-motion__demo"><button type="button" class="ao-btn" id="status-cycle"><span class="ao-status" data-status="queued"><span class="ao-status__dot"></span>待派单</span>点击切换状态 · 200ms</button></div></div>
+    <div class="ref-card"><div class="ref-motion__demo"><button type="button" class="ao-btn ao-btn--primary" data-open="drawer-demo">抽屉滑入 · 280ms</button></div></div>
+  </div>
+</section>
+</main>
+
+<!-- ================= 浮层实例 ================= -->
+<dialog class="ao-drawer" id="drawer-demo" data-size="md" aria-labelledby="drawer-title">
+  <header class="ao-layer__head"><h2 id="drawer-title" class="ao-text-section">待你审批 <span class="ao-count" data-tone="amber">3</span></h2>
+    <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-dismiss aria-label="关闭"><i data-icon="x"></i></button></header>
+  <div class="ao-layer__body">
+    <div class="ref-row"><label class="ref-row"><input type="checkbox"> 全选可批量</label><span class="ao-text-meta">安全批量只包含服务端标记为可批量的条目</span></div>
+    <div class="ao-approval inbox-entry"><div class="ao-approval__head"><input type="checkbox" aria-label="选择"><code>npm test -- desktop/renderer.test.mjs</code><span class="ao-text-meta ao-num">2m 前</span></div>
+      <span class="ao-text-meta">T-demo-17 · codex·gpt-6.2 · 工作区可写</span>
+      <div class="ao-approval__actions"><button type="button" class="ao-btn ao-btn--primary" data-size="sm">允许</button><button type="button" class="ao-btn ao-btn--danger" data-size="sm">拒绝</button><button type="button" class="ao-btn ao-btn--ghost" data-size="sm"><i data-icon="external" data-size="xs"></i>原生会话</button></div></div>
+    <div class="ao-approval inbox-entry"><div class="ao-approval__head"><input type="checkbox" aria-label="选择"><code>rg -n "snapshot" src</code><span class="ao-text-meta ao-num">5m 前</span></div>
+      <span class="ao-text-meta">T-demo-23 · deepseek·v4 · 只读</span>
+      <div class="ao-approval__actions"><button type="button" class="ao-btn ao-btn--primary" data-size="sm">允许</button><button type="button" class="ao-btn ao-btn--danger" data-size="sm">拒绝</button></div></div>
+    <div class="ao-approval inbox-entry"><div class="ao-approval__head"><code>git push origin ao/T-demo-16</code><span class="ao-text-meta ao-num">9m 前</span></div>
+      <span class="ao-text-meta">T-demo-16 · codex·gpt-6.2 · 工作区可写</span>
+      <div class="ao-approval__actions"><button type="button" class="ao-btn ao-btn--primary" data-size="sm">允许</button><button type="button" class="ao-btn ao-btn--danger" data-size="sm">拒绝</button></div>
+      <p class="ao-approval__boundary approval-boundary"><i data-icon="lock" data-size="xs"></i>不可批量：涉及远端写入，需要单独确认</p></div>
+  </div>
+  <footer class="ao-layer__foot"><span class="ao-text-meta">已选 0 条</span><button type="button" class="ao-btn" data-dismiss>关闭</button><button type="button" class="ao-btn ao-btn--primary" disabled>批量允许</button></footer>
+</dialog>
+
+<dialog class="ao-dialog" id="dialog-demo" data-size="sm" aria-labelledby="dialog-title">
+  <header class="ao-layer__head"><h2 id="dialog-title" class="ao-text-section">合入 T-demo-16 到 main？</h2>
+    <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-dismiss aria-label="关闭"><i data-icon="x"></i></button></header>
+  <div class="ao-layer__body">
+    <ul class="ao-text-body">
+      <li>目标分支 <code>main</code>（当前 <code>a000001</code>）</li>
+      <li>合入提交 <code>a000005</code> · <span class="ao-diff__add ao-num">+42</span> <span class="ao-diff__del ao-num">−7</span> · 3 个文件</li>
+      <li>自动核验：<span class="ao-status" data-status="done"><span class="ao-status__dot"></span>测试通过 12/12</span></li>
+    </ul>
+    <p class="ao-text-meta">快速模式会跳过人工代码审查，合入后可在时间线回溯。</p>
+  </div>
+  <footer class="ao-layer__foot"><span></span><button type="button" class="ao-btn" data-dismiss>取消</button><button type="button" class="ao-btn ao-btn--primary" data-dismiss><i data-icon="git-merge"></i>合入 main</button></footer>
+</dialog>
+
+<div class="ao-toast-region" id="notice" role="status" aria-live="polite" data-floating></div>
+</body>
+</html>

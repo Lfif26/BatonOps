@@ -1,0 +1,9 @@
+{
+  "id": "dsh",
+  "title": "DeepSeek Harness",
+  "entry": "adapter.ts",
+  "enabledByDefault": true,
+  "profileFields": {
+    "agentTeams": "boolean"
+  }
+}

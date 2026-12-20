@@ -1,0 +1,12 @@
+.ao/
+node_modules/
+dist/
+*.log
+.env*
+*.pem
+*.key
+*.p12
+*.pfx
+.vscode/
+.idea/
+coverage/

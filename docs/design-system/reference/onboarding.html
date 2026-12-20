@@ -1,0 +1,641 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BatonOps · 调度 — 首次启动指引与多项目切换器 · 视觉参考 v1.0</title>
+  <!-- 严格兼容 Electron CSP：零内联样式、零内联脚本、零外部字体/CDN、零 innerHTML -->
+  <link rel="stylesheet" href="../../../desktop/tokens.css">
+  <link rel="stylesheet" href="reference.css">
+  <link rel="stylesheet" href="onboarding-ref.css">
+  <script defer src="onboarding-ref.js"></script>
+</head>
+<body>
+<header class="ref-header">
+  <span class="ao-brand">
+    <span class="ao-brand__mark"><i data-icon="baton"></i></span>
+    <span class="ob-brand-title">BatonOps<span class="ob-brand-sep" aria-hidden="true">·</span>调度</span>
+    <span class="ao-tag" data-font="sans">M11 视觉参考</span>
+  </span>
+  <nav aria-label="参考页导航">
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="index.html"><i data-icon="arrow-left" data-size="xs"></i>设计系统总览</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#project-switcher">1 · 顶部多项目切换器</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#first-run-onboarding">2 · 首次启动新手指引</a>
+    <a class="ao-btn ao-btn--ghost" data-size="sm" href="#reference-contract">3 · 键盘与契约</a>
+  </nav>
+  <div class="ao-seg" role="radiogroup" aria-label="主题切换" id="theme-seg">
+    <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-theme-value="light"><i data-icon="sun"></i>浅色</button>
+    <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-theme-value="dark"><i data-icon="moon"></i>深色</button>
+  </div>
+  <button type="button" class="ao-chip-btn" id="motion-toggle" aria-pressed="false" title="模拟系统「减少动画」">减少动画</button>
+</header>
+
+<main class="ref-page ob-ref-page">
+
+<!-- ======================================================================
+     SECTION 1 · 顶部多项目文件夹切换器（Topbar + Switcher Popover）
+     ====================================================================== -->
+<section class="ref-section" id="project-switcher">
+  <header class="ob-sec-head">
+    <div class="ob-sec-head__copy">
+      <h1 class="ao-text-page">1 · 顶部多项目文件夹切换器（Topbar + Switcher Popover）</h1>
+      <p>左侧固定 <code>BatonOps · 调度</code> 品牌标志与当前项目切换胶囊。点击胶囊展开 Surface 3 浮层，支持同窗「切换」、独立「新窗」并行、仅移出最近列表（不触碰本地文件），以及选择新目录与重新打开新手指引。</p>
+    </div>
+    <div class="ob-demo-bar" role="group" aria-label="切换器预览状态">
+      <span class="ao-text-meta">样例态</span>
+      <div class="ao-seg" role="radiogroup" aria-label="切换器列表数据态" id="switcher-scenario-seg">
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-switcher-mode="rich">常规 4 项目</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-switcher-mode="single">仅当前项目</button>
+      </div>
+      <button type="button" class="ao-btn" data-size="sm" id="switcher-reset-btn"><i data-icon="rotate-ccw" data-size="xs"></i>重置列表</button>
+    </div>
+  </header>
+
+  <div class="ob-window ob-window--switcher" id="switcher-window">
+    <header class="ao-topbar ob-topbar">
+      <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" aria-label="折叠侧栏"><i data-icon="sidebar"></i></button>
+      <span class="ao-brand ob-brand">
+        <span class="ao-brand__mark"><i data-icon="baton"></i></span>
+        <span class="ob-brand-title">BatonOps<span class="ob-brand-sep" aria-hidden="true">·</span>调度</span>
+      </span>
+
+      <div class="ob-switcher-anchor">
+        <button type="button" class="ob-project-pill" id="project-switcher-trigger" aria-haspopup="dialog" aria-expanded="true" aria-controls="project-switcher-popover">
+          <i data-icon="folder" data-size="xs"></i>
+          <strong class="ob-project-pill__name" id="active-project-name">AO_Orchestrator</strong>
+          <span class="ob-project-pill__dot" aria-hidden="true">·</span>
+          <code class="ob-project-pill__branch" id="active-project-branch">main</code>
+          <span class="ob-project-pill__alert" id="active-project-alert" aria-label="存在待审批事项" title="存在待审批事项"></span>
+          <span class="ob-project-pill__caret"><i data-icon="chevron-down" data-size="xs"></i></span>
+        </button>
+
+        <section class="ob-popover" id="project-switcher-popover" role="dialog" aria-label="切换项目文件夹" aria-modal="false">
+          <header class="ob-popover__head">
+            <div class="ob-popover__title-row">
+              <h2 class="ao-text-card">项目文件夹</h2>
+              <span class="ao-count" id="switcher-count">4</span>
+            </div>
+            <span class="ao-text-meta">支持多窗口独立并行</span>
+          </header>
+
+          <div class="ob-popover__body">
+            <div class="ob-proj-list" id="switcher-project-list" role="list" aria-label="已打开与最近项目文件夹"></div>
+            <div class="ob-popover__empty" id="switcher-empty-hint" hidden>
+              <i data-icon="folder" data-size="sm"></i>
+              <span>暂无其他最近项目，可从下方选择本地代码库并行打开。</span>
+            </div>
+          </div>
+
+          <footer class="ob-popover__foot">
+            <button type="button" class="ob-popover__action" id="switcher-pick-folder">
+              <span class="ob-popover__action-icon"><i data-icon="folder-plus"></i></span>
+              <span class="ob-popover__action-copy">
+                <strong class="ao-text-control">选择本地文件夹…</strong>
+                <span class="ao-text-meta">只读预检后加入项目列表</span>
+              </span>
+              <kbd>Ctrl O</kbd>
+            </button>
+            <button type="button" class="ob-popover__action" id="switcher-reopen-onboarding">
+              <span class="ob-popover__action-icon"><i data-icon="compass"></i></span>
+              <span class="ob-popover__action-copy">
+                <strong class="ao-text-control">重新打开新手指引</strong>
+                <span class="ao-text-meta">重新探测本地 Agent 与默认角色配置</span>
+              </span>
+              <i data-icon="chevron-right" data-size="xs"></i>
+            </button>
+          </footer>
+        </section>
+      </div>
+
+      <span class="ao-topbar__spacer"></span>
+      <span class="ao-conn" role="status">已连接</span>
+      <button type="button" class="ao-chip-btn"><span class="ao-status" data-status="running"><span class="ao-status__dot"></span>总控运行中</span><code>codex·gpt-6.2</code></button>
+      <button type="button" class="ao-btn ao-btn--ghost" data-size="sm"><i data-icon="search"></i>搜索与命令<kbd>Ctrl K</kbd></button>
+      <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon ao-inbox-btn" data-size="sm" aria-label="待你审批">
+        <i data-icon="bell"></i>
+        <span class="ao-count" data-tone="amber" id="topbar-approval-count">2</span>
+      </button>
+      <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-size="sm" id="topbar-new-window-btn" aria-label="新窗口"><i data-icon="window"></i></button>
+    </header>
+
+    <div class="ob-switcher-backdrop" aria-hidden="true">
+      <div class="ao-metrics">
+        <span class="ao-metric" data-tone="accent"><span class="ao-metric__label">当前工作区</span><strong class="ao-metric__value" id="preview-metric-name">AO_Orchestrator</strong></span>
+        <span class="ao-metric"><span class="ao-metric__label">活动运行</span><strong class="ao-metric__value ao-num" id="preview-metric-runs">3</strong></span>
+        <span class="ao-metric" data-tone="amber"><span class="ao-metric__label">待审批</span><strong class="ao-metric__value ao-num" id="preview-metric-approvals">2</strong></span>
+        <span class="ao-metric"><span class="ao-metric__label">仓库状态</span><strong class="ao-metric__value ao-mono" id="preview-metric-branch">main@a000001</strong></span>
+      </div>
+      <div class="ob-ambient-workspace">
+        <aside class="ob-ambient-col">
+          <div class="ob-ambient-head">
+            <span class="ao-text-card">工作台上下文（浮层底衬）</span>
+            <span class="ao-text-meta" id="preview-workspace-path">D:\projects\batonops-demo</span>
+          </div>
+          <div class="ob-ambient-rows">
+            <div class="ob-ambient-row"><span class="ao-status" data-status="approval"><span class="ao-status__dot"></span>待审批</span><span class="ao-text-body">核验多项目切换器窗口生命周期隔离</span><code class="ao-text-meta">T-8a19c2</code></div>
+            <div class="ob-ambient-row"><span class="ao-status" data-status="running"><span class="ao-status__dot"></span>运行中</span><span class="ao-text-body">实现只读目录预检与非 Git 安全引导</span><code class="ao-text-meta">T-4f30e1</code></div>
+            <div class="ob-ambient-row"><span class="ao-status" data-status="review"><span class="ao-status__dot"></span>待验收</span><span class="ao-text-body">补齐本地 Harness 探测超时与版本解析</span><code class="ao-text-meta">T-2c91b7</code></div>
+          </div>
+        </aside>
+        <div class="ob-ambient-note">
+          <div class="ob-callout-mini">
+            <i data-icon="info" data-size="sm"></i>
+            <div>
+              <strong class="ao-text-card">交互提示</strong>
+              <p class="ao-text-meta">点击顶部左侧项目胶囊可收起 / 展开浮层；点击任意项目的「切换」会即时更新顶栏、底栏与工作区上下文；点击 <kbd>×</kbd> 仅将该项移出最近列表并支持撤销。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="ao-statusbar">
+      <span id="switcher-status-project">当前项目：AO_Orchestrator</span>
+      <code id="switcher-status-ref">main@a000001</code>
+      <span id="switcher-status-path" class="ao-mono">D:\projects\batonops-demo</span>
+      <span class="ao-topbar__spacer"></span>
+      <span>BatonOps · 调度 v1.0</span>
+    </footer>
+  </div>
+</section>
+
+<!-- ======================================================================
+     SECTION 2 · 首次启动新手指引（BatonOps · 调度 First-Run Onboarding）
+     ====================================================================== -->
+<section class="ref-section" id="first-run-onboarding">
+  <header class="ob-sec-head">
+    <div class="ob-sec-head__copy">
+      <h2 class="ao-text-page">2 · 首次启动新手指引（BatonOps · 调度 First-Run Onboarding）</h2>
+      <p>左侧三步进度轨道 + 右侧精密工作区。完整呈现本地适配 Agent 只读探测、三角色可视化编排映射、以及目标代码库只读预检与非 Git 目录安全引导。</p>
+    </div>
+    <div class="ob-demo-bar" role="group" aria-label="新手指引预览状态">
+      <span class="ao-text-meta">步骤 1 探测态</span>
+      <div class="ao-seg" role="radiogroup" aria-label="探测结果模拟" id="probe-scenario-seg">
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-probe-mode="ready">2/3 已就绪</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-probe-mode="empty">0/3 未就绪</button>
+      </div>
+      <span class="ao-text-meta">快捷跳步</span>
+      <div class="ao-seg" role="radiogroup" aria-label="快捷切换引导步骤" id="step-quick-seg">
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="true" data-jump-step="1">1 · 探测</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-jump-step="2">2 · 角色</button>
+        <button type="button" class="ao-seg__item" role="radio" aria-checked="false" data-jump-step="3">3 · 目录</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="ob-window ob-window--onboarding" id="onboarding-window">
+    <header class="ao-topbar ob-topbar">
+      <span class="ao-brand ob-brand">
+        <span class="ao-brand__mark"><i data-icon="baton"></i></span>
+        <span class="ob-brand-title">BatonOps<span class="ob-brand-sep" aria-hidden="true">·</span>调度</span>
+      </span>
+      <span class="ob-topbar-divider" aria-hidden="true"></span>
+      <span class="ao-tag" data-tone="accent" data-font="sans"><i data-icon="compass" data-size="xs"></i>首次启动指引</span>
+      <span class="ao-topbar__spacer"></span>
+      <span class="ao-status" id="ob-top-harness-status" data-status="done"><span class="ao-status__dot"></span><span id="ob-top-harness-text">2/3 Harness 就绪</span></span>
+      <span class="ao-text-meta ao-num" id="ob-step-counter">步骤 1 / 3</span>
+      <button type="button" class="ao-btn ao-btn--ghost" data-size="sm" id="ob-skip-btn">稍后配置</button>
+    </header>
+
+    <div class="ob-shell">
+      <!-- 左侧步骤轨道 -->
+      <aside class="ob-rail" aria-label="首次启动步骤导航">
+        <div class="ob-rail__intro">
+          <span class="ob-eyebrow">INITIALIZATION · 3 STEPS</span>
+          <h3 class="ao-text-section">接入你的本地开发编排</h3>
+          <p class="ao-text-meta">仅需三步确认本机工具、分工映射与目标仓库，随时可在设置或顶栏重新调整。</p>
+        </div>
+
+        <ol class="ob-steps" role="tablist" aria-orientation="vertical" aria-label="引导步骤" id="ob-step-list">
+          <li class="ob-step" data-step-item="1" data-state="active">
+            <button type="button" class="ob-step__btn" role="tab" id="ob-tab-1" aria-selected="true" aria-controls="ob-panel-1" data-step-target="1">
+              <span class="ob-step__index ao-num" aria-hidden="true"><span class="ob-step__num">01</span><span class="ob-step__check"><i data-icon="check" data-size="xs"></i></span></span>
+              <span class="ob-step__copy">
+                <strong class="ao-text-card">发现本地适配 Agent</strong>
+                <span class="ao-text-meta" id="rail-meta-1">2 / 3 个 Harness 已就绪</span>
+              </span>
+            </button>
+          </li>
+          <li class="ob-step" data-step-item="2" data-state="pending">
+            <button type="button" class="ob-step__btn" role="tab" id="ob-tab-2" aria-selected="false" aria-controls="ob-panel-2" data-step-target="2" tabindex="-1">
+              <span class="ob-step__index ao-num" aria-hidden="true"><span class="ob-step__num">02</span><span class="ob-step__check"><i data-icon="check" data-size="xs"></i></span></span>
+              <span class="ob-step__copy">
+                <strong class="ao-text-card">默认角色执行配置</strong>
+                <span class="ao-text-meta" id="rail-meta-2">主控 · Worker · 审查已配置</span>
+              </span>
+            </button>
+          </li>
+          <li class="ob-step" data-step-item="3" data-state="pending">
+            <button type="button" class="ob-step__btn" role="tab" id="ob-tab-3" aria-selected="false" aria-controls="ob-panel-3" data-step-target="3" tabindex="-1">
+              <span class="ob-step__index ao-num" aria-hidden="true"><span class="ob-step__num">03</span><span class="ob-step__check"><i data-icon="check" data-size="xs"></i></span></span>
+              <span class="ob-step__copy">
+                <strong class="ao-text-card">选择项目文件夹</strong>
+                <span class="ao-text-meta" id="rail-meta-3">billing-gateway · Git 就绪</span>
+              </span>
+            </button>
+          </li>
+        </ol>
+
+        <div class="ob-guardrail">
+          <div class="ob-guardrail__head">
+            <i data-icon="shield-check" data-size="sm"></i>
+            <strong class="ao-text-card">零静默变更承诺</strong>
+          </div>
+          <ul class="ob-guardrail__list">
+            <li><i data-icon="check" data-size="xs"></i><span>仅只读探测本机 CLI，不自动安装</span></li>
+            <li><i data-icon="check" data-size="xs"></i><span>默认安全标准模式，建单不扣额</span></li>
+            <li><i data-icon="check" data-size="xs"></i><span>目录预检零写入，不自动 git init</span></li>
+          </ul>
+        </div>
+      </aside>
+
+      <!-- 右侧精密工作区 -->
+      <div class="ob-stage">
+
+        <!-- ========== STEP 1 · 自动发现已安装适配 Agent ========== -->
+        <section class="ob-panel" id="ob-panel-1" role="tabpanel" aria-labelledby="ob-tab-1">
+          <div class="ob-panel__scroll">
+            <header class="ob-panel__head">
+              <div>
+                <span class="ob-eyebrow">STEP 01 · ENVIRONMENT DISCOVERY</span>
+                <h3 class="ao-text-page">自动发现已安装适配 Agent</h3>
+                <p class="ao-text-meta">通过只读版本查询扫描本机已安装的编码 Harness，确认可直接调度的本地执行环境。</p>
+              </div>
+              <div class="ob-panel__head-actions">
+                <button type="button" class="ao-btn" id="reprobe-btn"><i data-icon="rotate-ccw"></i><span id="reprobe-btn-label">重新探测</span></button>
+              </div>
+            </header>
+
+            <div class="ob-telemetry-strip" aria-live="polite">
+              <span class="ob-telemetry-item"><span class="ob-dot" data-tone="green"></span><span>已就绪 <strong class="ao-num" id="probe-ready-count">2</strong></span></span>
+              <span class="ob-telemetry-sep" aria-hidden="true"></span>
+              <span class="ob-telemetry-item"><span class="ob-dot" data-tone="neutral"></span><span>未检测到 <strong class="ao-num" id="probe-missing-count">1</strong></span></span>
+              <span class="ob-telemetry-sep" aria-hidden="true"></span>
+              <span class="ob-telemetry-item ao-text-meta"><i data-icon="eye" data-size="xs"></i><span>只读探测 · PATH 与本地配置</span></span>
+              <span class="ao-topbar__spacer"></span>
+              <span class="ao-text-meta ao-mono" id="probe-timestamp">上次探测 23:18:42 · 184ms</span>
+            </div>
+
+            <div class="ao-banner ao-banner--inline" data-tone="warning" id="probe-empty-banner" role="alert" hidden>
+              <i data-icon="alert-triangle"></i>
+              <div class="ao-banner__text">
+                <strong>尚未检测到可直接调度的本地 Agent CLI</strong>
+                <span class="ao-text-meta">请先按下方指引手动安装至少一个已适配 CLI 并完成登录，再点击「重新探测」；你仍可先浏览后续步骤了解编排机制。</span>
+              </div>
+            </div>
+
+            <div class="ob-harness-list" id="harness-card-list" aria-label="本地 Harness 探测结果"></div>
+
+            <div class="ob-pledge-banner" role="note">
+              <i data-icon="shield-check"></i>
+              <div class="ob-pledge-banner__copy">
+                <strong class="ao-text-card">绝不静默安装或修改系统环境</strong>
+                <p class="ao-text-meta">BatonOps · 调度不会替你运行全局包管理器、修改系统 PATH、写入环境变量或改变任何 CLI 的账号登录状态。所有工具安装均由你主动在终端完成。</p>
+              </div>
+            </div>
+          </div>
+
+          <footer class="ob-panel__foot">
+            <span class="ao-text-meta" id="step1-foot-hint">已有 2 个本地 Harness 可用，满足主控与审查异构协作</span>
+            <div class="ob-panel__foot-actions">
+              <button type="button" class="ao-btn ao-btn--primary" data-size="lg" id="step1-next-btn">下一步：配置默认角色<i data-icon="arrow-right"></i></button>
+            </div>
+          </footer>
+        </section>
+
+        <!-- ========== STEP 2 · 选择默认角色执行配置 ========== -->
+        <section class="ob-panel" id="ob-panel-2" role="tabpanel" aria-labelledby="ob-tab-2" hidden>
+          <div class="ob-panel__scroll">
+            <header class="ob-panel__head">
+              <div>
+                <span class="ob-eyebrow">STEP 02 · ROLE ORCHESTRATION</span>
+                <h3 class="ao-text-page">选择默认角色执行配置</h3>
+                <p class="ao-text-meta">将已就绪的本地执行配置映射到三个核心协作角色；进入项目工作台后仍可按工单随时单独覆写。</p>
+              </div>
+              <div class="ob-panel__head-actions">
+                <button type="button" class="ao-btn ao-btn--ghost" id="reset-roles-btn"><i data-icon="rotate-ccw" data-size="xs"></i>恢复推荐搭配</button>
+              </div>
+            </header>
+
+            <!-- 可视化编排链路条 -->
+            <div class="ob-orch-frame" aria-label="调度编排闭环示意">
+              <div class="ob-orch-frame__head">
+                <span class="ao-text-meta">默认标准交付链路</span>
+                <span class="ao-mode" data-mode="standard"><i data-icon="shield-check"></i>标准模式</span>
+              </div>
+              <ol class="ob-orch-track">
+                <li class="ob-orch-node" data-role-tone="accent">
+                  <button type="button" class="ob-orch-node__card" data-focus-role="supervisor">
+                    <span class="ob-orch-node__head"><i data-icon="users" data-size="xs"></i><strong>主控 Supervisor</strong></span>
+                    <code class="ao-tag" id="orch-tag-supervisor">codex · gpt-6.2 · high</code>
+                    <span class="ao-text-meta">拆解工单与调度协调</span>
+                  </button>
+                </li>
+                <li class="ob-orch-arrow" aria-hidden="true"><i data-icon="arrow-right" data-size="xs"></i></li>
+                <li class="ob-orch-node" data-role-tone="blue">
+                  <button type="button" class="ob-orch-node__card" data-focus-role="worker">
+                    <span class="ob-orch-node__head"><i data-icon="git-branch" data-size="xs"></i><strong>开发 Worker</strong></span>
+                    <code class="ao-tag" id="orch-tag-worker">codex · gpt-6.2 · medium</code>
+                    <span class="ao-text-meta">隔离工作树编码与自测</span>
+                  </button>
+                </li>
+                <li class="ob-orch-arrow" aria-hidden="true"><i data-icon="arrow-right" data-size="xs"></i></li>
+                <li class="ob-orch-node" data-role-tone="violet">
+                  <button type="button" class="ob-orch-node__card" data-focus-role="review">
+                    <span class="ob-orch-node__head"><i data-icon="eye-check" data-size="xs"></i><strong>质量审查 Review</strong></span>
+                    <code class="ao-tag" id="orch-tag-review">dsh · deepseek-v4</code>
+                    <span class="ao-text-meta">独立复核 Diff 与实测</span>
+                  </button>
+                </li>
+                <li class="ob-orch-arrow" aria-hidden="true"><i data-icon="arrow-right" data-size="xs"></i></li>
+                <li class="ob-orch-node" data-role-tone="green">
+                  <div class="ob-orch-node__card ob-orch-node__card--fixed">
+                    <span class="ob-orch-node__head"><i data-icon="git-merge" data-size="xs"></i><strong>人工确认合入</strong><i data-icon="lock" data-size="xs"></i></span>
+                    <span class="ao-tag" data-tone="accent" data-font="sans">人工最终把关</span>
+                    <span class="ao-text-meta">确认证据后合入主分支</span>
+                  </div>
+                </li>
+              </ol>
+            </div>
+
+            <!-- 三个核心角色选择卡 -->
+            <div class="ob-role-grid">
+              <article class="ob-role-card" data-role-card="supervisor" data-role-tone="accent">
+                <header class="ob-role-card__head">
+                  <span class="ob-role-card__icon"><i data-icon="users"></i></span>
+                  <div>
+                    <h4 class="ao-text-card">主控 Supervisor</h4>
+                    <p class="ao-text-meta">规划拆解、依赖编排与异常汇总</p>
+                  </div>
+                </header>
+                <label class="ao-field">
+                  <span class="ao-field__label">默认执行配置</span>
+                  <span class="ao-select-wrap">
+                    <select class="ao-select" id="select-role-supervisor" data-role-select="supervisor">
+                      <option value="codex-high" selected>codex-supervisor · codex · gpt-6.2 (high) · 推荐</option>
+                      <option value="codex-medium">codex-balanced · codex · gpt-6.2 (medium)</option>
+                      <option value="dsh-v4">dsh-planner · dsh · deepseek-v4</option>
+                      <option value="gemini-disabled" disabled>gemini-pro · 未检测到 Gemini CLI</option>
+                    </select>
+                    <i data-icon="chevron-down"></i>
+                  </span>
+                </label>
+                <div class="ob-role-card__facts" id="facts-role-supervisor">
+                  <span class="ao-tag" data-font="sans">只读规划 + 派单</span>
+                  <span class="ao-tag" data-tone="accent" data-font="sans">按需唤醒</span>
+                </div>
+              </article>
+
+              <article class="ob-role-card" data-role-card="worker" data-role-tone="blue">
+                <header class="ob-role-card__head">
+                  <span class="ob-role-card__icon"><i data-icon="cpu"></i></span>
+                  <div>
+                    <h4 class="ao-text-card">开发 Worker</h4>
+                    <p class="ao-text-meta">在独立工作树实现改动并跑最小测试</p>
+                  </div>
+                </header>
+                <label class="ao-field">
+                  <span class="ao-field__label">默认执行配置</span>
+                  <span class="ao-select-wrap">
+                    <select class="ao-select" id="select-role-worker" data-role-select="worker">
+                      <option value="codex-medium" selected>codex-worker · codex · gpt-6.2 (medium) · 推荐</option>
+                      <option value="codex-high">codex-worker-high · codex · gpt-6.2 (high)</option>
+                      <option value="dsh-v4">dsh-worker · dsh · deepseek-v4</option>
+                      <option value="gemini-disabled" disabled>gemini-worker · 未检测到 Gemini CLI</option>
+                    </select>
+                    <i data-icon="chevron-down"></i>
+                  </span>
+                </label>
+                <div class="ob-role-card__facts" id="facts-role-worker">
+                  <span class="ao-tag" data-tone="amber" data-font="sans">工作区可写</span>
+                  <span class="ao-tag" data-font="sans">隔离工作树</span>
+                </div>
+              </article>
+
+              <article class="ob-role-card" data-role-card="review" data-role-tone="violet">
+                <header class="ob-role-card__head">
+                  <span class="ob-role-card__icon"><i data-icon="eye-check"></i></span>
+                  <div>
+                    <h4 class="ao-text-card">质量审查 Review</h4>
+                    <p class="ao-text-meta">对照验收清单独立复核 Diff 与实测证据</p>
+                  </div>
+                </header>
+                <label class="ao-field">
+                  <span class="ao-field__label">默认执行配置</span>
+                  <span class="ao-select-wrap">
+                    <select class="ao-select" id="select-role-review" data-role-select="review">
+                      <option value="dsh-v4" selected>dsh-review · dsh · deepseek-v4 (只读) · 推荐异构</option>
+                      <option value="codex-high">codex-review · codex · gpt-6.2 (只读 · high)</option>
+                      <option value="codex-medium">codex-review-fast · codex · gpt-6.2 (只读)</option>
+                      <option value="gemini-disabled" disabled>gemini-review · 未检测到 Gemini CLI</option>
+                    </select>
+                    <i data-icon="chevron-down"></i>
+                  </span>
+                </label>
+                <div class="ob-role-card__facts" id="facts-role-review">
+                  <span class="ao-tag" data-font="sans">只读审查</span>
+                  <span class="ao-tag" data-tone="accent" data-font="sans">异构交叉复核</span>
+                </div>
+              </article>
+            </div>
+
+            <!-- 透明模式与额度说明 -->
+            <div class="ob-pledge-banner" role="note">
+              <i data-icon="shield-check"></i>
+              <div class="ob-pledge-banner__copy">
+                <strong class="ao-text-card">默认安全标准模式 · 创建工单不会自动扣额</strong>
+                <p class="ao-text-meta">新项目默认启用「标准模式」（独立质量审查 + 敏感命令人工审批 + 人工确认合入）。新建或编辑工单只保存在本地任务库，只有你显式点击「派发」启动运行后才会调用模型并产生额度消耗。</p>
+              </div>
+            </div>
+          </div>
+
+          <footer class="ob-panel__foot">
+            <button type="button" class="ao-btn" id="step2-prev-btn"><i data-icon="arrow-left"></i>上一步</button>
+            <div class="ob-panel__foot-actions">
+              <button type="button" class="ao-btn ao-btn--primary" data-size="lg" id="step2-next-btn">下一步：选择项目文件夹<i data-icon="arrow-right"></i></button>
+            </div>
+          </footer>
+        </section>
+
+        <!-- ========== STEP 3 · 选择项目文件夹进入开发 ========== -->
+        <section class="ob-panel" id="ob-panel-3" role="tabpanel" aria-labelledby="ob-tab-3" hidden>
+          <div class="ob-panel__scroll">
+            <header class="ob-panel__head">
+              <div>
+                <span class="ob-eyebrow">STEP 03 · TARGET WORKSPACE</span>
+                <h3 class="ao-text-page">选择项目文件夹进入开发</h3>
+                <p class="ao-text-meta">选择要协作开发的本地代码仓库。右侧只读预检不会向目录写入任何文件或执行 Git 变更。</p>
+              </div>
+            </header>
+
+            <div class="ob-folder-grid">
+              <!-- 左栏：系统目录选择 + 最近项目快选 -->
+              <div class="ob-folder-col">
+                <div class="ob-picker-box">
+                  <div class="ob-picker-box__head">
+                    <span class="ob-picker-box__icon"><i data-icon="folder-open" data-size="md"></i></span>
+                    <div class="ob-picker-box__meta">
+                      <strong class="ao-text-card" id="step3-picked-name">billing-gateway</strong>
+                      <code class="ob-path-code" id="step3-picked-path">D:\Projects\fin\billing-gateway</code>
+                    </div>
+                  </div>
+                  <div class="ob-picker-box__actions">
+                    <button type="button" class="ao-btn" id="step3-browse-btn"><i data-icon="folder-plus"></i>选择本地文件夹…</button>
+                    <button type="button" class="ao-btn ao-btn--ghost" data-size="sm" id="step3-copy-path-btn"><i data-icon="copy" data-size="xs"></i>复制路径</button>
+                  </div>
+                </div>
+
+                <div class="ob-recent-box">
+                  <div class="ob-recent-box__head">
+                    <h4 class="ao-text-card">最近项目快选</h4>
+                    <span class="ao-text-meta">点击即刻运行只读预检</span>
+                  </div>
+                  <div class="ob-recent-list" id="step3-recent-list" role="radiogroup" aria-label="最近项目文件夹快选"></div>
+                </div>
+              </div>
+
+              <!-- 右栏：只读仓库预检卡片 -->
+              <section class="ob-preflight" aria-label="只读仓库预检结果" aria-live="polite">
+                <header class="ob-preflight__head">
+                  <div class="ob-preflight__title">
+                    <i data-icon="eye"></i>
+                    <h4 class="ao-text-card">只读仓库预检</h4>
+                  </div>
+                  <span class="ao-tag" data-font="sans">零写入 · 只读检查</span>
+                </header>
+
+                <!-- 目录边界对照：工具目录 vs 目标项目目录 -->
+                <div class="ob-dir-compare">
+                  <div class="ob-dir-compare__row">
+                    <span class="ob-dir-compare__label">当前工具目录</span>
+                    <code class="ob-dir-compare__path" id="preflight-tool-dir">C:\Program Files\BatonOps</code>
+                  </div>
+                  <div class="ob-dir-compare__row" data-role="target">
+                    <span class="ob-dir-compare__label">目标项目目录</span>
+                    <code class="ob-dir-compare__path" id="preflight-target-dir">D:\Projects\fin\billing-gateway</code>
+                  </div>
+                  <div class="ob-dir-compare__note" id="preflight-same-dir-note" hidden>
+                    <i data-icon="info" data-size="xs"></i>
+                    <span>目标目录与当前工具源码目录一致（自举开发模式）。状态库与隔离工作树仍只写入目标目录的 <code>.ao/</code>。</span>
+                  </div>
+                </div>
+
+                <!-- 三项预检条目：目录有效 / Git 仓库 / 现有 .ao/ 状态 -->
+                <ul class="ob-check-list" id="preflight-check-list"></ul>
+
+                <!-- 非 Git 目录引导卡片（绝不自动 git init） -->
+                <div class="ob-nongit-guide" id="preflight-nongit-guide" hidden>
+                  <div class="ob-nongit-guide__head">
+                    <i data-icon="alert-triangle"></i>
+                    <div>
+                      <strong class="ao-text-card">该目录尚未初始化 Git · 绝不会自动执行 git init</strong>
+                      <p class="ao-text-meta">BatonOps · 调度依赖 Git 工作树隔离并发改动并保留回滚基线。请先在终端自行初始化并创建首个提交，或改选已有 Git 仓库。</p>
+                    </div>
+                  </div>
+                  <div class="ob-cmd-box">
+                    <code id="nongit-cmd-text">cd "D:\workspace\demo\Desktop\scratch-notes" &amp;&amp; git init &amp;&amp; git add -A &amp;&amp; git commit -m "chore: initial commit"</code>
+                    <button type="button" class="ao-btn ao-btn--ghost" data-size="xs" id="copy-nongit-cmd-btn"><i data-icon="copy" data-size="xs"></i>复制命令</button>
+                  </div>
+                  <div class="ob-nongit-guide__actions">
+                    <button type="button" class="ao-btn" data-size="sm" id="recheck-folder-btn"><i data-icon="rotate-ccw" data-size="xs"></i>我已初始化，重新预检</button>
+                    <button type="button" class="ao-btn ao-btn--ghost" data-size="sm" id="pick-valid-git-btn">改选推荐 Git 仓库</button>
+                  </div>
+                </div>
+              </section>
+            </div>
+
+            <div class="ao-banner ao-banner--inline" data-tone="info" id="onboarding-complete-banner" hidden>
+              <i data-icon="check-circle"></i>
+              <div class="ao-banner__text">
+                <strong id="complete-banner-title">已就绪 · 即将进入工作台</strong>
+                <span class="ao-text-meta" id="complete-banner-detail"></span>
+              </div>
+              <div class="ao-banner__actions">
+                <button type="button" class="ao-btn" data-size="sm" id="complete-sync-switcher-btn">同步到顶栏切换器</button>
+              </div>
+            </div>
+          </div>
+
+          <footer class="ob-panel__foot">
+            <div class="ob-panel__foot-left">
+              <button type="button" class="ao-btn" id="step3-prev-btn"><i data-icon="arrow-left"></i>上一步</button>
+              <span class="ao-text-meta" id="step3-foot-status">只读预检通过 · 已区分工具与项目目录</span>
+            </div>
+            <div class="ob-panel__foot-actions">
+              <button type="button" class="ao-btn ao-btn--primary" data-size="lg" id="enter-workbench-btn">进入该项目工作台<i data-icon="arrow-right"></i></button>
+            </div>
+          </footer>
+        </section>
+
+      </div>
+    </div>
+
+    <footer class="ao-statusbar">
+      <span id="ob-status-probe">环境探测：2/3 就绪</span>
+      <span>默认模式：标准</span>
+      <span id="ob-status-target" class="ao-mono">目标：D:\Projects\fin\billing-gateway</span>
+      <span class="ao-topbar__spacer"></span>
+      <span>BatonOps · 调度 v1.0</span>
+    </footer>
+  </div>
+</section>
+
+<!-- ======================================================================
+     SECTION 3 · 键盘操作与 M11 落地契约速查
+     ====================================================================== -->
+<section class="ref-section" id="reference-contract">
+  <header>
+    <h2 class="ao-text-page">3 · 键盘操作与落地契约速查</h2>
+    <p>供 M11 下游前端开发 Agent 核对：延续 <code>docs/design-system.md</code> 第 8.1 节十条硬性清单，全部状态以属性驱动且支持完整键盘流。</p>
+  </header>
+  <div class="ref-grid ref-grid--2">
+    <div class="ref-card">
+      <h3>键盘导航与焦点闭环</h3>
+      <dl class="ob-spec-list">
+        <dt><kbd>↑</kbd> / <kbd>↓</kbd></dt>
+        <dd>在顶部项目切换器列表或左侧引导步骤轨道间移动焦点</dd>
+        <dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt>
+        <dd>触发项目切换、步骤切换或预检快选</dd>
+        <dt><kbd>Esc</kbd></dt>
+        <dd>关闭项目切换浮层或目录选择弹窗，并立即将焦点归还触发按钮</dd>
+        <dt><kbd>Alt+1</kbd> … <kbd>3</kbd></dt>
+        <dd>在新手指引工作区快速定位步骤 1 / 2 / 3（输入框外生效）</dd>
+      </dl>
+    </div>
+    <div class="ref-card">
+      <h3>视觉与安全硬边界</h3>
+      <dl class="ob-spec-list">
+        <dt>品牌壳层</dt>
+        <dd>外层统一呈现 <code>BatonOps · 调度</code>，界面文案不暴露内部进程与底层实现细节</dd>
+        <dt>Token &amp; CSP</dt>
+        <dd>100% 引用 <code>desktop/tokens.css</code> Semantic / Domain 变量；零内联样式、零 <code>innerHTML</code></dd>
+        <dt>无障碍与双主题</dt>
+        <dd>每个状态同时具备色调 + 图标/形状 + 中文标签；Light / Dark 与减少动画自动降级</dd>
+        <dt>零静默变更</dt>
+        <dd>绝不自动安装 CLI、不自动扣额、不自动 <code>git init</code>，移出列表绝不删除本地文件</dd>
+      </dl>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<!-- 模拟系统文件夹选择弹窗（供顶栏切换器与第 3 步共用，遵守 showModal + Esc 回焦规范） -->
+<dialog class="ao-dialog" id="folder-picker-dialog" data-size="sm" aria-labelledby="folder-dialog-title">
+  <header class="ao-layer__head">
+    <h2 id="folder-dialog-title" class="ao-text-section"><i data-icon="folder-open"></i>选择本地项目文件夹（静态模拟）</h2>
+    <button type="button" class="ao-btn ao-btn--ghost ao-btn--icon" data-close-dialog aria-label="关闭"><i data-icon="x"></i></button>
+  </header>
+  <div class="ao-layer__body">
+    <p class="ao-text-meta">真实桌面端将唤起系统原生文件夹选择框。此处提供 3 个预设目录，用于测试预检识别与列表添加。</p>
+    <div class="ob-dialog-folders" id="dialog-folder-options"></div>
+  </div>
+  <footer class="ao-layer__foot">
+    <span class="ao-text-meta">仅只读探测所选路径</span>
+    <button type="button" class="ao-btn" data-close-dialog>取消</button>
+  </footer>
+</dialog>
+
+<div class="ao-toast-region" id="notice" role="status" aria-live="polite" data-floating></div>
+</body>
+</html>

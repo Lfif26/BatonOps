@@ -1,0 +1,16 @@
+@layer ao.legacy, ao.tokens, ao.base, ao.layout, ao.components, ao.graphs, ao.views, ao.utilities;
+
+@import url("board.css") layer(ao.legacy);
+@import url("dependencies.css") layer(ao.legacy);
+@import url("architecture.css") layer(ao.legacy);
+@import url("documents.css") layer(ao.legacy);
+@import url("milestones.css") layer(ao.legacy);
+@import url("tokens.css") layer(ao.tokens);
+@import url("base.css") layer(ao.base);
+@import url("layout.css") layer(ao.layout);
+@import url("components.css") layer(ao.components);
+@import url("onboarding.css") layer(ao.views);
+@import url("views/flow-views.css") layer(ao.views);
+@import url("views/inbox-watchdog.css") layer(ao.views);
+@import url("views/milestones-quota.css") layer(ao.views);
+@import url("m11-workspace.css") layer(ao.views);

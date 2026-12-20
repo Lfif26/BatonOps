@@ -1,0 +1,114 @@
+/* 里程碑进度 · 开发计划事实与实时工单状态分开呈现 */
+
+dialog:has(.milestones-panel),dialog.milestones-dialog{width:min(1120px,96vw)}
+dialog.milestones-dialog{border:1px solid var(--line,#d7dfda);padding:0;border-radius:9px;
+  background:var(--paper,#fff);color:var(--ink,#1c2927);max-height:92vh}
+dialog.milestones-dialog::backdrop{background:#11251f66}
+.milestones-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:12px 16px;border-bottom:1px solid var(--line,#d7dfda)}
+.milestones-dialog-head h2{font-size:18px}
+
+.milestones-summary{border:1px solid var(--line,#d7dfda);border-radius:8px;background:var(--paper,#fff);
+  padding:11px 13px;min-width:0;overflow-wrap:anywhere}
+.milestones-summary-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.milestones-summary-title{display:flex;flex-direction:column;gap:3px;min-width:0}
+.milestones-kicker{color:var(--muted,#586864);font-size:11px;font-weight:700;letter-spacing:.04em}
+.milestones-figures{margin:0;display:flex;align-items:baseline;gap:4px;flex-wrap:wrap;font-size:12px;color:var(--muted,#586864)}
+.milestones-label{font-size:11px;color:var(--muted,#586864);font-weight:600}
+.milestones-accepted{font-size:21px;line-height:1.15;color:var(--brand,#116451);font-variant-numeric:tabular-nums}
+.milestones-remaining{font-size:12px;color:#6e4b10;background:#fff7e8;border-radius:4px;padding:1px 6px}
+.milestones-open{white-space:nowrap;font-size:12px}
+.milestones-current{margin:8px 0 0;padding:6px 9px;border-left:3px solid var(--brand,#116451);
+  border-radius:3px;background:#eef6f1;color:#234f41;font-size:12px;font-weight:600;overflow-wrap:anywhere}
+.milestones-current.missing{border-left-color:#cf8d22;background:#fff7e8;color:#6e4b10}
+.milestones-empty{margin:8px 0 0;padding:8px 10px;border:1px dashed #cbd8d0;border-radius:5px;
+  background:#f7faf8;color:var(--muted,#586864);font-size:12px;overflow-wrap:anywhere}
+.milestones-empty-large{margin:0;padding:22px 18px;text-align:left}
+.milestones-empty-large strong{display:block;margin-bottom:5px;color:var(--ink,#1c2927);font-size:14px}
+.milestones-empty-large p{margin:0;font-size:12px;color:var(--muted,#586864)}
+
+.milestones-expand{margin:9px 0 0;border-top:1px dashed #dce5df;padding-top:7px}
+.milestones-expand>summary{cursor:pointer;color:var(--brand,#116451);font-size:12px;font-weight:650}
+.milestones-expand[open]>summary{margin-bottom:8px}
+.milestones-footnote{margin:9px 0 0;color:var(--muted,#586864);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+
+.milestones-stages{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.milestone-stage{border:1px solid #d9e3dd;border-left:3px solid #9db3a9;border-radius:7px;
+  background:#fbfdfb;padding:9px 11px;min-width:0;overflow-wrap:anywhere}
+.milestone-stage[data-status='已验收']{border-left-color:#4c8f6e;background:#f7fbf8}
+.milestone-stage[data-status='进行中']{border-left-color:#2e8a63;background:#f5fbf7}
+.milestone-stage[data-status='待验收']{border-left-color:#cf8d22;background:#fffaf0}
+.milestone-stage[data-status='待开始']{border-left-color:#aebbb5;background:#fafbfa}
+.milestone-stage[data-current='true']{box-shadow:inset 0 0 0 1px #8bb69e}
+.milestone-stage-head{display:flex;align-items:flex-start;justify-content:space-between;gap:9px}
+.milestone-stage-title{min-width:0;display:flex;flex-direction:column;gap:2px}
+.milestone-title-line{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;min-width:0}
+.milestone-id{display:inline-flex;align-items:center;padding:1px 5px;border-radius:3px;background:#eef3f0;
+  color:#456357;font-family:"IBM Plex Mono",Consolas,monospace;font-size:11px;font-weight:700;white-space:nowrap}
+.milestone-title{font-size:13px;line-height:1.4;min-width:0;overflow-wrap:anywhere}
+.milestone-current-tag{color:#176446;font-size:10px;font-weight:700}
+.milestone-status{display:inline-flex;align-items:center;white-space:nowrap;padding:2px 7px;border-radius:4px;
+  background:#edf0ee;color:#485851;font-size:10px;font-weight:700}
+.milestone-status.accepted{background:#dff3e7;color:#176446}
+.milestone-status.active{background:#d8f0e3;color:#0f5a43}
+.milestone-status.review{background:#fdf0d7;color:#80520c}
+.milestone-status.pending{background:#eef2ef;color:#557066}
+.milestone-stage-status-note{margin:3px 0 0;color:var(--muted,#586864);font-size:10px}
+.milestone-segment{margin-top:6px;min-width:0}
+.milestone-text{margin:2px 0 0;font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;color:#2e413a}
+.milestone-text.subtle{color:var(--muted,#586864)}
+
+.milestone-tasks{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
+.milestone-task{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:3px 6px;
+  border:1px solid #d5e0d9;border-radius:4px;background:#fff;font-size:11px;font-weight:400;
+  text-align:left;overflow-wrap:anywhere}
+button.milestone-task{cursor:pointer;color:inherit}
+button.milestone-task:hover:enabled{background:#eef6f1;border-color:#77a18f}
+.milestone-task.missing{border-style:dashed;background:#f7f8f7;color:#6a7671}
+.milestone-task-head{display:inline-flex;align-items:baseline;gap:5px;min-width:0}
+.milestone-task-id{font-size:10px;color:#2c5a7a;white-space:nowrap}
+.milestone-task-title{min-width:0;overflow-wrap:anywhere}
+.milestone-task-status{display:inline-flex;align-items:center;white-space:nowrap;padding:1px 5px;border-radius:3px;
+  background:#edf0ee;color:#485851;font-size:10px;font-weight:650}
+.milestone-task-status.done{background:#dff3e7;color:#176446}
+.milestone-task-status.running,.milestone-task-status.in_progress{background:#d8f0e3;color:#0f5a43}
+.milestone-task-status.review,.milestone-task-status.waiting{background:#fdf0d7;color:#80520c}
+.milestone-task-status.failed,.milestone-task-status.blocked,.milestone-task-status.quota_blocked{background:#fbe6df;color:#903d2a}
+.milestone-task-missing{color:#8a5d20;font-size:10px;white-space:nowrap}
+
+.milestones-panel{display:flex;flex-direction:column;gap:10px;min-width:0}
+.milestones-panel-body{display:flex;flex-direction:column;gap:9px;min-width:0}
+.milestones-panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.milestones-panel-title{min-width:0}
+.milestones-heading{display:flex;align-items:baseline;gap:8px;font-size:18px;letter-spacing:-.02em}
+.milestones-count{display:inline-flex;align-items:center;justify-content:center;min-width:30px;height:20px;
+  padding:0 7px;border-radius:10px;background:var(--wash,#f2f5f2);color:var(--muted,#586864);
+  font-size:11px;font-weight:650;font-variant-numeric:tabular-nums}
+.milestones-subtitle{color:var(--muted,#586864);font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+
+@media(max-width:700px){
+  .milestones-open{width:100%}
+  .milestone-stage{padding:8px 9px}
+  .milestone-task{width:100%}
+  .milestone-task-head{flex:1 1 auto}
+}
+@media(prefers-reduced-motion:reduce){
+  .milestones-open,.milestone-task{transition:none}
+}
+
+.milestone-versions, .milestone-version {
+  display: grid;
+  min-inline-size: 0;
+  gap: var(--ao-space-2);
+}
+.milestone-version-toggle {
+  text-align: start;
+  padding: var(--ao-space-2) var(--ao-space-3);
+  border: var(--ao-border-w) solid var(--ao-border-default);
+  border-radius: var(--ao-radius-md);
+  color: var(--ao-text-primary);
+  background: var(--ao-bg-surface-2);
+  font: inherit;
+  cursor: pointer;
+}
+.milestone-version-toggle:hover { background: var(--ao-bg-hover); }

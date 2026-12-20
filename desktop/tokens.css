@@ -1,0 +1,565 @@
+/* ==========================================================================
+   调度 · Agent Orchestrator — Design Tokens  v1.0.0
+   唯一来源：docs/design-system.md（第 2/3/4/7 章）。修改 Token 必须同步规范文档。
+   约束：本文件只声明 CSS Custom Properties，不写任何选择器样式。
+   前缀：--ao-p-*  Primitive（原始色板，组件禁止直接引用）
+         --ao-*    Semantic / Domain（组件只允许引用这一层）
+   主题：<html data-theme="light|dark">；未设置时按 Light。
+   ========================================================================== */
+
+/* #region primitives */
+:root {
+  /* Neutral · 带极轻青调的冷灰（与品牌青同温） */
+  --ao-p-neutral-0: #ffffff;
+  --ao-p-neutral-25: #fafbfb;
+  --ao-p-neutral-50: #f3f5f5;
+  --ao-p-neutral-100: #eceff0;
+  --ao-p-neutral-150: #e3e7e8;
+  --ao-p-neutral-200: #d4d9db;
+  --ao-p-neutral-300: #b8bfc2;
+  --ao-p-neutral-400: #8f989c;
+  --ao-p-neutral-500: #6c767a;
+  --ao-p-neutral-600: #545d61;
+  --ao-p-neutral-700: #40484c;
+  --ao-p-neutral-800: #2b3134;
+  --ao-p-neutral-850: #1f2427;
+  --ao-p-neutral-900: #191d20;
+  --ao-p-neutral-925: #131618;
+  --ao-p-neutral-950: #0c0e10;
+
+  /* Teal · 品牌「调度青」（延续现有 #116451） */
+  --ao-p-teal-50: #edfaf6;
+  --ao-p-teal-100: #d3f1e8;
+  --ao-p-teal-200: #a8e2d2;
+  --ao-p-teal-300: #6fcbb6;
+  --ao-p-teal-400: #3db8a0;
+  --ao-p-teal-500: #1f9a84;
+  --ao-p-teal-600: #157d6b;
+  --ao-p-teal-700: #0f6b5a;
+  --ao-p-teal-800: #0c5549;
+  --ao-p-teal-900: #0b463d;
+  --ao-p-teal-950: #052a24;
+
+  --ao-p-blue-50: #eff6ff;
+  --ao-p-blue-200: #bfdbfe;
+  --ao-p-blue-300: #93c5fd;
+  --ao-p-blue-400: #60a5fa;
+  --ao-p-blue-500: #3b82f6;
+  --ao-p-blue-600: #2563eb;
+  --ao-p-blue-700: #1d4ed8;
+
+  --ao-p-indigo-50: #eef2ff;
+  --ao-p-indigo-200: #c7d2fe;
+  --ao-p-indigo-300: #a5b4fc;
+  --ao-p-indigo-400: #818cf8;
+  --ao-p-indigo-500: #6366f1;
+  --ao-p-indigo-700: #4338ca;
+
+  --ao-p-cyan-50: #ecfeff;
+  --ao-p-cyan-200: #a5f3fc;
+  --ao-p-cyan-300: #67e8f9;
+  --ao-p-cyan-400: #22d3ee;
+  --ao-p-cyan-600: #0891b2;
+  --ao-p-cyan-700: #0e7490;
+  --ao-p-cyan-800: #155e75;
+
+  --ao-p-violet-50: #f5f3ff;
+  --ao-p-violet-200: #ddd6fe;
+  --ao-p-violet-300: #c4b5fd;
+  --ao-p-violet-400: #a78bfa;
+  --ao-p-violet-500: #8b5cf6;
+  --ao-p-violet-700: #6d28d9;
+
+  --ao-p-amber-50: #fffbeb;
+  --ao-p-amber-200: #fde68a;
+  --ao-p-amber-300: #fcd34d;
+  --ao-p-amber-400: #fbbf24;
+  --ao-p-amber-500: #f59e0b;
+  --ao-p-amber-600: #d97706;
+  --ao-p-amber-800: #92400e;
+
+  --ao-p-orange-50: #fff7ed;
+  --ao-p-orange-200: #fed7aa;
+  --ao-p-orange-300: #fdba74;
+  --ao-p-orange-400: #fb923c;
+  --ao-p-orange-500: #f97316;
+  --ao-p-orange-600: #ea580c;
+  --ao-p-orange-800: #9a3412;
+
+  --ao-p-red-50: #fef2f2;
+  --ao-p-red-200: #fecaca;
+  --ao-p-red-300: #fca5a5;
+  --ao-p-red-400: #f87171;
+  --ao-p-red-500: #ef4444;
+  --ao-p-red-600: #dc2626;
+  --ao-p-red-700: #b91c1c;
+
+  --ao-p-green-50: #f0fdf4;
+  --ao-p-green-200: #bbf7d0;
+  --ao-p-green-300: #86efac;
+  --ao-p-green-400: #4ade80;
+  --ao-p-green-500: #22c55e;
+  --ao-p-green-600: #16a34a;
+  --ao-p-green-700: #15803d;
+}
+/* #endregion primitives */
+
+/* #region foundation */
+:root {
+  /* ---- Typography（第 3 章） ---- */
+  --ao-font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  --ao-font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "JetBrains Mono", "Microsoft YaHei UI", monospace;
+
+  --ao-fs-display: 24px;   --ao-lh-display: 32px;
+  --ao-fs-page: 18px;      --ao-lh-page: 26px;
+  --ao-fs-section: 15px;   --ao-lh-section: 22px;
+  --ao-fs-card: 13px;      --ao-lh-card: 20px;
+  --ao-fs-body: 13px;      --ao-lh-body: 20px;
+  --ao-fs-control: 13px;   --ao-lh-control: 20px;
+  --ao-fs-meta: 12px;      --ao-lh-meta: 18px;
+  --ao-fs-code: 12px;      --ao-lh-code: 18px;
+  --ao-fs-micro: 11px;     --ao-lh-micro: 14px;   /* 仅限纯数字/拉丁字符：计数徽标、缩放百分比 */
+
+  --ao-fw-regular: 400;
+  --ao-fw-medium: 500;
+  --ao-fw-semibold: 600;
+  --ao-ls-display: -0.01em;  /* 只作用于拉丁/数字，CJK 段落禁用负字距 */
+  --ao-ls-eyebrow: 0.04em;
+
+  /* ---- Spacing · 4px 基准（第 4 章） ---- */
+  --ao-space-0: 0;
+  --ao-space-px: 1px;
+  --ao-space-0-5: 2px;
+  --ao-space-1: 4px;
+  --ao-space-1-5: 6px;
+  --ao-space-2: 8px;
+  --ao-space-2-5: 10px;
+  --ao-space-3: 12px;
+  --ao-space-4: 16px;
+  --ao-space-5: 20px;
+  --ao-space-6: 24px;
+  --ao-space-8: 32px;
+  --ao-space-10: 40px;
+  --ao-space-12: 48px;
+
+  /* ---- Radius ---- */
+  --ao-radius-xs: 2px;    /* Diff 词级高亮、kbd 内角 */
+  --ao-radius-sm: 4px;    /* 按钮、输入、标签、徽章 */
+  --ao-radius-md: 6px;    /* 卡片、面板、图谱节点、Banner */
+  --ao-radius-lg: 8px;    /* 抽屉内卡片、弹窗、菜单、Toast */
+  --ao-radius-xl: 12px;   /* 命令面板（唯一） */
+  --ao-radius-full: 999px;/* 计数徽标、状态点、Toggle */
+
+  /* ---- Sizes ---- */
+  --ao-control-h-xs: 20px;
+  --ao-control-h-sm: 24px;
+  --ao-control-h-md: 28px;  /* 默认 */
+  --ao-control-h-lg: 32px;
+  --ao-row-h-compact: 28px;
+  --ao-row-h: 32px;
+  --ao-row-h-comfort: 40px;
+  --ao-icon-xs: 12px;
+  --ao-icon-sm: 16px;      /* 默认 16 网格 */
+  --ao-icon-md: 20px;      /* 导航、空态 20 网格 */
+  --ao-icon-stroke: 1.5px;
+  --ao-dot-size: 6px;
+  --ao-border-w: 1px;
+  --ao-stripe-w: 3px;      /* 卡片/节点左侧状态色条 */
+  --ao-focus-w: 2px;
+  --ao-focus-offset: 2px;
+
+  /* ---- Layout Shell（第 1 章） ---- */
+  --ao-topbar-h: 44px;
+  --ao-statusbar-h: 24px;
+  --ao-banner-h: 36px;
+  --ao-sidebar-w: 224px;
+  --ao-sidebar-w-collapsed: 52px;
+  --ao-queue-w: 336px;
+  --ao-queue-w-min: 280px;
+  --ao-queue-w-max: 480px;
+  --ao-inspector-w-min: 520px;
+  --ao-context-w: 340px;
+  --ao-splitter-w: 1px;
+  --ao-splitter-hit: 8px;
+  --ao-panel-head-h: 40px;
+  --ao-drawer-w-sm: 400px;
+  --ao-drawer-w-md: 520px;
+  --ao-drawer-w-lg: 720px;
+  --ao-drawer-w-xl: 960px;
+  --ao-dialog-w-sm: 420px;
+  --ao-dialog-w-md: 560px;
+  --ao-dialog-w-lg: 800px;
+  --ao-dialog-w-focus: min(1280px, calc(100vw - 64px));
+  --ao-toast-w: 360px;
+  --ao-content-max: 1200px;  /* 治理页正文最大宽度 */
+
+  /* ---- Z-Index（第 4 章；<dialog>.showModal() 与 popover 走浏览器 Top Layer） ---- */
+  --ao-z-base: 0;
+  --ao-z-raised: 1;
+  --ao-z-sticky: 10;
+  --ao-z-splitter: 20;
+  --ao-z-graph-ui: 30;
+  --ao-z-topbar: 100;
+  --ao-z-banner: 110;
+  --ao-z-sidebar-overlay: 200;
+  --ao-z-drawer-backdrop: 300;
+  --ao-z-drawer: 310;
+  --ao-z-dropdown: 400;
+  --ao-z-tooltip: 500;
+  --ao-z-toast: 600;
+
+  /* ---- Motion（第 7 章） ---- */
+  --ao-dur-instant: 80ms;
+  --ao-dur-fast: 140ms;
+  --ao-dur-base: 200ms;
+  --ao-dur-slow: 280ms;
+  --ao-dur-breathe: 1600ms;
+  --ao-dur-pulse: 2000ms;
+  --ao-dur-flow: 1200ms;
+  --ao-dur-skeleton: 1400ms;
+  --ao-dur-spin: 800ms;
+  --ao-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ao-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ao-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ao-ease-linear: linear;
+  --ao-motion-offset-sm: 4px;
+  --ao-motion-offset-md: 8px;
+  --ao-motion-offset-drawer: 24px;
+  --ao-anim-pulse: ao-pulse;
+  --ao-anim-breathe: ao-breathe;
+  --ao-anim-flow: ao-flow;
+  --ao-anim-spin: ao-spin;
+  --ao-anim-shimmer: ao-shimmer;
+
+  /* ---- Graph geometry（第 6 章） ---- */
+  --ao-graph-grid: 16px;
+  --ao-graph-dag-node-w: 232px;
+  --ao-graph-dag-node-h: 64px;
+  --ao-graph-dag-col-gap: 72px;
+  --ao-graph-dag-row-gap: 12px;
+  --ao-graph-role-node-w: 208px;
+  --ao-graph-role-node-h: 84px;
+  --ao-graph-role-tier-gap: 56px;
+  --ao-graph-biz-node-w: 192px;
+  --ao-graph-biz-node-h: 60px;
+  --ao-graph-biz-lane-pad: 16px;
+  --ao-graph-edge-w: 1.5px;
+  --ao-graph-edge-w-strong: 2.5px;
+  --ao-graph-dim-opacity: 0.28;
+  --ao-graph-minimap-w: 168px;
+  --ao-graph-minimap-h: 104px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ao-dur-fast: var(--ao-dur-instant);
+    --ao-dur-base: var(--ao-dur-instant);
+    --ao-dur-slow: var(--ao-dur-instant);
+    --ao-motion-offset-sm: 0px;
+    --ao-motion-offset-md: 0px;
+    --ao-motion-offset-drawer: 0px;
+    --ao-anim-pulse: none;
+    --ao-anim-breathe: none;
+    --ao-anim-flow: none;
+    --ao-anim-spin: none;
+    --ao-anim-shimmer: none;
+  }
+}
+/* #endregion foundation */
+
+/* #region semantic-light */
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surface 层级：0 画布 → 1 面板 → 2 内嵌/分组头 → 3 浮层 */
+  --ao-bg-canvas: var(--ao-p-neutral-50);
+  --ao-bg-surface-1: var(--ao-p-neutral-0);
+  --ao-bg-surface-2: var(--ao-p-neutral-25);
+  --ao-bg-surface-3: var(--ao-p-neutral-0);
+  --ao-bg-sunken: #f0f2f3;
+  --ao-bg-hover: rgba(16, 24, 28, 0.045);
+  --ao-bg-active: rgba(16, 24, 28, 0.08);
+  --ao-bg-selected: var(--ao-p-teal-50);
+  --ao-bg-selected-hover: var(--ao-p-teal-100);
+  --ao-bg-toast: var(--ao-p-neutral-850);
+  --ao-bg-tooltip: var(--ao-p-neutral-850);
+  --ao-bg-backdrop: rgba(12, 18, 20, 0.36);
+  --ao-bg-topbar: var(--ao-p-neutral-0);
+  --ao-bg-sidebar: var(--ao-p-neutral-50);
+
+  /* Border */
+  --ao-border-hairline: var(--ao-p-neutral-150);
+  --ao-border-default: var(--ao-p-neutral-200);
+  --ao-border-strong: var(--ao-p-neutral-300);
+  --ao-border-input: #7c8589;   /* ≥3:1 非文本对比 */
+  --ao-border-input-hover: #5f686c;
+
+  /* Text */
+  --ao-text-primary: var(--ao-p-neutral-900);
+  --ao-text-secondary: #454d51;
+  --ao-text-muted: #616a6f;
+  --ao-text-disabled: #a0a8ab;
+  --ao-text-placeholder: #7a8488;
+  --ao-text-on-solid: #ffffff;
+  --ao-text-on-toast: #eef1f2;
+  --ao-text-link: var(--ao-p-teal-700);
+
+  /* Accent · 调度青 */
+  --ao-accent-fg: var(--ao-p-teal-700);
+  --ao-accent-solid: var(--ao-p-teal-700);
+  --ao-accent-solid-hover: var(--ao-p-teal-800);
+  --ao-accent-solid-active: var(--ao-p-teal-900);
+  --ao-accent-subtle: var(--ao-p-teal-50);
+  --ao-accent-subtle-hover: var(--ao-p-teal-100);
+  --ao-accent-border: var(--ao-p-teal-500);
+  --ao-focus-ring: var(--ao-p-teal-600);
+  --ao-focus-halo: rgba(21, 125, 107, 0.18);
+  --ao-danger-solid: var(--ao-p-red-600);
+  --ao-danger-solid-hover: var(--ao-p-red-700);
+
+  /* Tone 套件：fg 文字 / bg 填充 / border 描边 / solid 色点·色条·进度 */
+  --ao-tone-neutral-fg: #4a5357;  --ao-tone-neutral-bg: var(--ao-p-neutral-100); --ao-tone-neutral-border: var(--ao-p-neutral-200); --ao-tone-neutral-solid: #7b8589;
+  --ao-tone-accent-fg: #0c5e4f;   --ao-tone-accent-bg: var(--ao-p-teal-50);      --ao-tone-accent-border: var(--ao-p-teal-200);    --ao-tone-accent-solid: var(--ao-p-teal-600);
+  --ao-tone-blue-fg: var(--ao-p-blue-700);    --ao-tone-blue-bg: var(--ao-p-blue-50);    --ao-tone-blue-border: var(--ao-p-blue-200);    --ao-tone-blue-solid: var(--ao-p-blue-600);
+  --ao-tone-indigo-fg: var(--ao-p-indigo-700); --ao-tone-indigo-bg: var(--ao-p-indigo-50); --ao-tone-indigo-border: var(--ao-p-indigo-200); --ao-tone-indigo-solid: var(--ao-p-indigo-500);
+  --ao-tone-cyan-fg: var(--ao-p-cyan-800);    --ao-tone-cyan-bg: var(--ao-p-cyan-50);    --ao-tone-cyan-border: var(--ao-p-cyan-200);    --ao-tone-cyan-solid: var(--ao-p-cyan-600);
+  --ao-tone-violet-fg: var(--ao-p-violet-700); --ao-tone-violet-bg: var(--ao-p-violet-50); --ao-tone-violet-border: var(--ao-p-violet-200); --ao-tone-violet-solid: var(--ao-p-violet-500);
+  --ao-tone-amber-fg: var(--ao-p-amber-800);  --ao-tone-amber-bg: var(--ao-p-amber-50);  --ao-tone-amber-border: var(--ao-p-amber-200);  --ao-tone-amber-solid: #c46a04;
+  --ao-tone-orange-fg: var(--ao-p-orange-800); --ao-tone-orange-bg: var(--ao-p-orange-50); --ao-tone-orange-border: var(--ao-p-orange-200); --ao-tone-orange-solid: var(--ao-p-orange-600);
+  --ao-tone-red-fg: var(--ao-p-red-700);      --ao-tone-red-bg: var(--ao-p-red-50);      --ao-tone-red-border: var(--ao-p-red-200);      --ao-tone-red-solid: var(--ao-p-red-600);
+  --ao-tone-green-fg: var(--ao-p-green-700);  --ao-tone-green-bg: var(--ao-p-green-50);  --ao-tone-green-border: var(--ao-p-green-200);  --ao-tone-green-solid: var(--ao-p-green-600);
+
+  /* 交付模式：去色相的「结构色」，避免与任何状态色撞色 */
+  --ao-mode-fast-bg: var(--ao-p-neutral-800);
+  --ao-mode-fast-fg: #ffffff;
+  --ao-mode-fast-border: var(--ao-p-neutral-800);
+  --ao-mode-standard-bg: transparent;
+  --ao-mode-standard-fg: var(--ao-p-neutral-700);
+  --ao-mode-standard-border: #7c8589;
+
+  /* Diff */
+  --ao-diff-bg: var(--ao-p-neutral-0);
+  --ao-diff-gutter-bg: var(--ao-p-neutral-25);
+  --ao-diff-gutter-fg: #646e72;
+  --ao-diff-add-bg: #e9f7ee;
+  --ao-diff-add-word-bg: #bfe8cc;
+  --ao-diff-add-gutter-bg: #d5f0de;
+  --ao-diff-add-fg: #116430;
+  --ao-diff-del-bg: #fdeeee;
+  --ao-diff-del-word-bg: #f7c9c9;
+  --ao-diff-del-gutter-bg: #fadcdc;
+  --ao-diff-del-fg: var(--ao-p-red-700);
+  --ao-diff-hunk-bg: #eef2fb;
+  --ao-diff-hunk-fg: #3a4f9e;
+  --ao-diff-file-head-bg: var(--ao-p-neutral-50);
+
+  /* 额度未知态斜纹 */
+  --ao-hatch-a: var(--ao-p-neutral-150);
+  --ao-hatch-b: var(--ao-p-neutral-0);
+
+  /* Graph 画布 */
+  --ao-graph-canvas: #f6f8f8;
+  --ao-graph-grid-dot: #d3d9db;
+  --ao-graph-node-bg: var(--ao-p-neutral-0);
+  --ao-graph-node-border: var(--ao-p-neutral-200);
+  --ao-graph-edge: #858f93;
+  --ao-graph-edge-muted: #c9d0d2;
+  --ao-graph-lane-bg: rgba(16, 24, 28, 0.025);
+  --ao-graph-lane-border: var(--ao-p-neutral-200);
+  --ao-graph-bus-bg: var(--ao-p-neutral-800);
+  --ao-graph-bus-fg: #e8eced;
+
+  /* 业务架构图 C 的类别色（模块类型，非状态） */
+  --ao-cat-1: #4560cc;  --ao-cat-1-bg: #edf0fc;
+  --ao-cat-2: #0f7562;  --ao-cat-2-bg: #e7f5f1;
+  --ao-cat-3: #7646d6;  --ao-cat-3-bg: #f3eefc;
+  --ao-cat-4: #9e5807;  --ao-cat-4-bg: #fbf2e4;
+  --ao-cat-5: #c03767;  --ao-cat-5-bg: #fbecf1;
+  --ao-cat-6: #0c728c;  --ao-cat-6-bg: #e6f5f9;
+  --ao-cat-7: #56700f;  --ao-cat-7-bg: #f0f5e4;
+  --ao-cat-8: #5d6b72;  --ao-cat-8-bg: #eef1f2;
+
+  /* Elevation：Light 用轻阴影 */
+  --ao-shadow-1: 0 1px 2px rgba(16, 24, 28, 0.06);
+  --ao-shadow-2: 0 1px 3px rgba(16, 24, 28, 0.06), 0 4px 12px rgba(16, 24, 28, 0.08);
+  --ao-shadow-3: -1px 0 0 rgba(16, 24, 28, 0.04), -12px 0 32px rgba(16, 24, 28, 0.10);
+  --ao-shadow-4: 0 2px 6px rgba(16, 24, 28, 0.08), 0 16px 48px rgba(16, 24, 28, 0.18);
+  --ao-highlight-top: inset 0 0 0 0 transparent;
+}
+/* #endregion semantic-light */
+
+/* #region semantic-dark */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ao-bg-canvas: var(--ao-p-neutral-950);
+  --ao-bg-surface-1: var(--ao-p-neutral-925);
+  --ao-bg-surface-2: var(--ao-p-neutral-900);
+  --ao-bg-surface-3: var(--ao-p-neutral-850);
+  --ao-bg-sunken: #0e1113;
+  --ao-bg-hover: rgba(255, 255, 255, 0.045);
+  --ao-bg-active: rgba(255, 255, 255, 0.08);
+  --ao-bg-selected: rgba(61, 184, 160, 0.13);
+  --ao-bg-selected-hover: rgba(61, 184, 160, 0.19);
+  --ao-bg-toast: var(--ao-p-neutral-800);
+  --ao-bg-tooltip: var(--ao-p-neutral-800);
+  --ao-bg-backdrop: rgba(0, 0, 0, 0.56);
+  --ao-bg-topbar: var(--ao-p-neutral-950);
+  --ao-bg-sidebar: var(--ao-p-neutral-950);
+
+  --ao-border-hairline: rgba(255, 255, 255, 0.07);
+  --ao-border-default: rgba(255, 255, 255, 0.11);
+  --ao-border-strong: rgba(255, 255, 255, 0.20);
+  --ao-border-input: #6d777c;
+  --ao-border-input-hover: #86919e;
+
+  --ao-text-primary: #e6eaeb;
+  --ao-text-secondary: #b3bbbe;
+  --ao-text-muted: #8c969a;
+  --ao-text-disabled: #586165;
+  --ao-text-placeholder: #737d82;
+  --ao-text-on-solid: #ffffff;
+  --ao-text-on-toast: #e6eaeb;
+  --ao-text-link: var(--ao-p-teal-300);
+
+  --ao-accent-fg: var(--ao-p-teal-300);
+  --ao-accent-solid: #137360;
+  --ao-accent-solid-hover: #0f6656;
+  --ao-accent-solid-active: #0c584a;
+  --ao-accent-subtle: rgba(61, 184, 160, 0.13);
+  --ao-accent-subtle-hover: rgba(61, 184, 160, 0.19);
+  --ao-accent-border: var(--ao-p-teal-400);
+  --ao-focus-ring: var(--ao-p-teal-400);
+  --ao-focus-halo: rgba(61, 184, 160, 0.24);
+  --ao-danger-solid: #c42f2f;
+  --ao-danger-solid-hover: #ad2727;
+
+  --ao-tone-neutral-fg: #b3bbbe;  --ao-tone-neutral-bg: rgba(180, 188, 191, 0.10); --ao-tone-neutral-border: rgba(180, 188, 191, 0.22); --ao-tone-neutral-solid: #7f8a8e;
+  --ao-tone-accent-fg: var(--ao-p-teal-300);  --ao-tone-accent-bg: rgba(61, 184, 160, 0.13);  --ao-tone-accent-border: rgba(61, 184, 160, 0.34);  --ao-tone-accent-solid: var(--ao-p-teal-400);
+  --ao-tone-blue-fg: var(--ao-p-blue-300);    --ao-tone-blue-bg: rgba(96, 165, 250, 0.13);   --ao-tone-blue-border: rgba(96, 165, 250, 0.34);   --ao-tone-blue-solid: var(--ao-p-blue-500);
+  --ao-tone-indigo-fg: var(--ao-p-indigo-300); --ao-tone-indigo-bg: rgba(129, 140, 248, 0.14); --ao-tone-indigo-border: rgba(129, 140, 248, 0.34); --ao-tone-indigo-solid: var(--ao-p-indigo-400);
+  --ao-tone-cyan-fg: var(--ao-p-cyan-300);    --ao-tone-cyan-bg: rgba(34, 211, 238, 0.11);   --ao-tone-cyan-border: rgba(34, 211, 238, 0.30);   --ao-tone-cyan-solid: var(--ao-p-cyan-400);
+  --ao-tone-violet-fg: var(--ao-p-violet-300); --ao-tone-violet-bg: rgba(167, 139, 250, 0.14); --ao-tone-violet-border: rgba(167, 139, 250, 0.34); --ao-tone-violet-solid: var(--ao-p-violet-400);
+  --ao-tone-amber-fg: var(--ao-p-amber-300);  --ao-tone-amber-bg: rgba(251, 191, 36, 0.12);  --ao-tone-amber-border: rgba(251, 191, 36, 0.32);  --ao-tone-amber-solid: var(--ao-p-amber-400);
+  --ao-tone-orange-fg: var(--ao-p-orange-300); --ao-tone-orange-bg: rgba(251, 146, 60, 0.13); --ao-tone-orange-border: rgba(251, 146, 60, 0.34); --ao-tone-orange-solid: var(--ao-p-orange-400);
+  --ao-tone-red-fg: var(--ao-p-red-300);      --ao-tone-red-bg: rgba(248, 113, 113, 0.13);   --ao-tone-red-border: rgba(248, 113, 113, 0.34);   --ao-tone-red-solid: var(--ao-p-red-400);
+  --ao-tone-green-fg: var(--ao-p-green-300);  --ao-tone-green-bg: rgba(74, 222, 128, 0.11);  --ao-tone-green-border: rgba(74, 222, 128, 0.30);  --ao-tone-green-solid: var(--ao-p-green-500);
+
+  --ao-mode-fast-bg: #e6eaeb;
+  --ao-mode-fast-fg: var(--ao-p-neutral-925);
+  --ao-mode-fast-border: #e6eaeb;
+  --ao-mode-standard-bg: transparent;
+  --ao-mode-standard-fg: #c3cacd;
+  --ao-mode-standard-border: #6a757a;
+
+  --ao-diff-bg: #101315;
+  --ao-diff-gutter-bg: #14181a;
+  --ao-diff-gutter-fg: #7f898d;
+  --ao-diff-add-bg: rgba(46, 160, 67, 0.14);
+  --ao-diff-add-word-bg: rgba(46, 160, 67, 0.38);
+  --ao-diff-add-gutter-bg: rgba(46, 160, 67, 0.22);
+  --ao-diff-add-fg: var(--ao-p-green-300);
+  --ao-diff-del-bg: rgba(248, 81, 73, 0.14);
+  --ao-diff-del-word-bg: rgba(248, 81, 73, 0.38);
+  --ao-diff-del-gutter-bg: rgba(248, 81, 73, 0.22);
+  --ao-diff-del-fg: var(--ao-p-red-300);
+  --ao-diff-hunk-bg: rgba(96, 165, 250, 0.10);
+  --ao-diff-hunk-fg: var(--ao-p-blue-300);
+  --ao-diff-file-head-bg: var(--ao-p-neutral-900);
+
+  --ao-hatch-a: rgba(255, 255, 255, 0.09);
+  --ao-hatch-b: rgba(255, 255, 255, 0.02);
+
+  --ao-graph-canvas: #0f1214;
+  --ao-graph-grid-dot: #262c30;
+  --ao-graph-node-bg: var(--ao-p-neutral-900);
+  --ao-graph-node-border: rgba(255, 255, 255, 0.12);
+  --ao-graph-edge: #5d686d;
+  --ao-graph-edge-muted: #353d41;
+  --ao-graph-lane-bg: rgba(255, 255, 255, 0.025);
+  --ao-graph-lane-border: rgba(255, 255, 255, 0.09);
+  --ao-graph-bus-bg: #252b2f;
+  --ao-graph-bus-fg: #dfe4e6;
+
+  --ao-cat-1: #93a6f5;  --ao-cat-1-bg: rgba(147, 166, 245, 0.14);
+  --ao-cat-2: #5fd0b6;  --ao-cat-2-bg: rgba(95, 208, 182, 0.13);
+  --ao-cat-3: #bfa2f7;  --ao-cat-3-bg: rgba(191, 162, 247, 0.14);
+  --ao-cat-4: #eab36a;  --ao-cat-4-bg: rgba(234, 179, 106, 0.13);
+  --ao-cat-5: #f190b2;  --ao-cat-5-bg: rgba(241, 144, 178, 0.13);
+  --ao-cat-6: #6fd0e8;  --ao-cat-6-bg: rgba(111, 208, 232, 0.12);
+  --ao-cat-7: #b5d36a;  --ao-cat-7-bg: rgba(181, 211, 106, 0.12);
+  --ao-cat-8: #a6b2b8;  --ao-cat-8-bg: rgba(166, 178, 184, 0.12);
+
+  /* Elevation：Dark 以 1px 微弱高光描边 + 低扩散阴影替代重阴影 */
+  --ao-shadow-1: 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --ao-shadow-2: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 8px 24px rgba(0, 0, 0, 0.40);
+  --ao-shadow-3: -1px 0 0 rgba(255, 255, 255, 0.08), -16px 0 40px rgba(0, 0, 0, 0.45);
+  --ao-shadow-4: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 24px 64px rgba(0, 0, 0, 0.55);
+  --ao-highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+/* #endregion semantic-dark */
+
+/* #region domain */
+/* Domain 别名只引用 Tone，主题切换零重复；挂在 [data-theme] 上保证局部主题子树正确重算 */
+:root,
+[data-theme] {
+  /* ---- 任务状态（task.status） ---- */
+  --ao-status-queued-fg: var(--ao-tone-neutral-fg);   --ao-status-queued-bg: var(--ao-tone-neutral-bg);   --ao-status-queued-border: var(--ao-tone-neutral-border);   --ao-status-queued-solid: var(--ao-tone-neutral-solid);
+  --ao-status-waiting-fg: var(--ao-tone-indigo-fg);   --ao-status-waiting-bg: var(--ao-tone-indigo-bg);   --ao-status-waiting-border: var(--ao-tone-indigo-border);   --ao-status-waiting-solid: var(--ao-tone-indigo-solid);
+  --ao-status-running-fg: var(--ao-tone-blue-fg);     --ao-status-running-bg: var(--ao-tone-blue-bg);     --ao-status-running-border: var(--ao-tone-blue-border);     --ao-status-running-solid: var(--ao-tone-blue-solid);
+  --ao-status-external-fg: var(--ao-tone-cyan-fg);    --ao-status-external-bg: var(--ao-tone-cyan-bg);    --ao-status-external-border: var(--ao-tone-cyan-border);    --ao-status-external-solid: var(--ao-tone-cyan-solid);
+  --ao-status-approval-fg: var(--ao-tone-amber-fg);   --ao-status-approval-bg: var(--ao-tone-amber-bg);   --ao-status-approval-border: var(--ao-tone-amber-border);   --ao-status-approval-solid: var(--ao-tone-amber-solid);
+  --ao-status-review-fg: var(--ao-tone-violet-fg);    --ao-status-review-bg: var(--ao-tone-violet-bg);    --ao-status-review-border: var(--ao-tone-violet-border);    --ao-status-review-solid: var(--ao-tone-violet-solid);
+  --ao-status-done-fg: var(--ao-tone-green-fg);       --ao-status-done-bg: var(--ao-tone-green-bg);       --ao-status-done-border: var(--ao-tone-green-border);       --ao-status-done-solid: var(--ao-tone-green-solid);
+  --ao-status-failed-fg: var(--ao-tone-red-fg);       --ao-status-failed-bg: var(--ao-tone-red-bg);       --ao-status-failed-border: var(--ao-tone-red-border);       --ao-status-failed-solid: var(--ao-tone-red-solid);
+  --ao-status-blocked-fg: var(--ao-tone-orange-fg);   --ao-status-blocked-bg: var(--ao-tone-orange-bg);   --ao-status-blocked-border: var(--ao-tone-orange-border);   --ao-status-blocked-solid: var(--ao-tone-orange-solid);
+  --ao-status-quota-fg: var(--ao-tone-orange-fg);     --ao-status-quota-bg: var(--ao-tone-orange-bg);     --ao-status-quota-border: var(--ao-tone-orange-border);     --ao-status-quota-solid: var(--ao-tone-orange-solid);
+  --ao-status-rework-fg: var(--ao-tone-orange-fg);    --ao-status-rework-bg: var(--ao-tone-orange-bg);    --ao-status-rework-border: var(--ao-tone-orange-border);    --ao-status-rework-solid: var(--ao-tone-orange-solid);
+  --ao-status-paused-fg: var(--ao-tone-neutral-fg);   --ao-status-paused-bg: var(--ao-tone-neutral-bg);   --ao-status-paused-border: var(--ao-tone-neutral-border);   --ao-status-paused-solid: var(--ao-tone-neutral-solid);
+  --ao-status-cancelled-fg: var(--ao-text-muted);     --ao-status-cancelled-bg: transparent;              --ao-status-cancelled-border: var(--ao-border-default);     --ao-status-cancelled-solid: var(--ao-border-strong);
+  --ao-status-lost-fg: var(--ao-tone-red-fg);         --ao-status-lost-bg: transparent;                   --ao-status-lost-border: var(--ao-tone-red-border);         --ao-status-lost-solid: var(--ao-tone-red-solid);
+
+  /* ---- Watchdog 微观状态 ---- */
+  --ao-wd-checkout-fg: var(--ao-tone-indigo-fg);  --ao-wd-checkout-bg: var(--ao-tone-indigo-bg);  --ao-wd-checkout-solid: var(--ao-tone-indigo-solid);
+  --ao-wd-thinking-fg: var(--ao-tone-blue-fg);    --ao-wd-thinking-bg: var(--ao-tone-blue-bg);    --ao-wd-thinking-solid: var(--ao-tone-blue-solid);
+  --ao-wd-tool-fg: var(--ao-tone-cyan-fg);        --ao-wd-tool-bg: var(--ao-tone-cyan-bg);        --ao-wd-tool-solid: var(--ao-tone-cyan-solid);
+  --ao-wd-approval-fg: var(--ao-tone-amber-fg);   --ao-wd-approval-bg: var(--ao-tone-amber-bg);   --ao-wd-approval-solid: var(--ao-tone-amber-solid);
+  --ao-wd-silent-fg: var(--ao-tone-neutral-fg);   --ao-wd-silent-bg: transparent;                 --ao-wd-silent-solid: var(--ao-tone-neutral-solid);
+  --ao-wd-lost-fg: var(--ao-tone-red-fg);         --ao-wd-lost-bg: transparent;                   --ao-wd-lost-solid: var(--ao-tone-red-solid);
+  --ao-wd-quota-fg: var(--ao-tone-orange-fg);     --ao-wd-quota-bg: var(--ao-tone-orange-bg);     --ao-wd-quota-solid: var(--ao-tone-orange-solid);
+
+  /* ---- 审批结果（approval result） ---- */
+  --ao-approval-pending: var(--ao-tone-amber-solid);
+  --ao-approval-answered: var(--ao-tone-green-solid);
+  --ao-approval-denied: var(--ao-tone-red-solid);
+  --ao-approval-changed: var(--ao-tone-amber-solid);
+  --ao-approval-expired: var(--ao-tone-neutral-solid);
+  --ao-approval-handled: var(--ao-tone-neutral-solid);
+  --ao-approval-failed: var(--ao-tone-red-solid);
+
+  /* ---- 额度 / 预算四态 ---- */
+  --ao-quota-safe: var(--ao-tone-green-solid);
+  --ao-quota-warn: var(--ao-tone-amber-solid);
+  --ao-quota-exhausted: var(--ao-tone-red-solid);
+  --ao-quota-unknown: var(--ao-tone-neutral-solid);
+  --ao-quota-track: var(--ao-tone-neutral-bg);
+  --ao-quota-budget-line: var(--ao-text-primary);
+
+  /* ---- 语义反馈（Banner / Toast / Field） ---- */
+  --ao-info-fg: var(--ao-tone-blue-fg);       --ao-info-bg: var(--ao-tone-blue-bg);       --ao-info-border: var(--ao-tone-blue-border);       --ao-info-solid: var(--ao-tone-blue-solid);
+  --ao-success-fg: var(--ao-tone-green-fg);   --ao-success-bg: var(--ao-tone-green-bg);   --ao-success-border: var(--ao-tone-green-border);   --ao-success-solid: var(--ao-tone-green-solid);
+  --ao-warning-fg: var(--ao-tone-amber-fg);   --ao-warning-bg: var(--ao-tone-amber-bg);   --ao-warning-border: var(--ao-tone-amber-border);   --ao-warning-solid: var(--ao-tone-amber-solid);
+  --ao-danger-fg: var(--ao-tone-red-fg);      --ao-danger-bg: var(--ao-tone-red-bg);      --ao-danger-border: var(--ao-tone-red-border);
+  --ao-stale-fg: var(--ao-tone-amber-fg);     --ao-stale-bg: var(--ao-tone-amber-bg);     --ao-stale-border: var(--ao-tone-amber-solid);
+
+  /* ---- 图谱连线状态 ---- */
+  --ao-edge-default: var(--ao-graph-edge);
+  --ao-edge-satisfied: var(--ao-graph-edge-muted);
+  --ao-edge-pending: var(--ao-tone-indigo-solid);
+  --ao-edge-active: var(--ao-tone-blue-solid);
+  --ao-edge-blocked: var(--ao-tone-red-solid);
+  --ao-edge-critical: var(--ao-accent-solid);
+  --ao-edge-highlight: var(--ao-accent-border);
+}
+/* #endregion domain */

@@ -1,0 +1,7 @@
+{
+  "id": "codex",
+  "title": "Codex App Server",
+  "entry": "adapter.ts",
+  "enabledByDefault": true,
+  "profileFields": {}
+}
