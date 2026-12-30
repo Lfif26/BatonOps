@@ -1,0 +1,15 @@
+{
+  "id": "acp",
+  "title": "ACP 通用适配器（Antigravity / 外部 Agent）",
+  "entry": "adapter.ts",
+  "enabledByDefault": true,
+  "profileFields": {
+    "acpPreset": "string",
+    "acpBin": "string",
+    "acpArgs": "string",
+    "acpMode": "string",
+    "acpAppDataDir": "string",
+    "acpProject": "string",
+    "acpSandbox": "boolean"
+  }
+}

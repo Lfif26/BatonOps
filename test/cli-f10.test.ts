@@ -78,6 +78,95 @@ async function fixture(t: TestContext) {
   return {root, env, child, logs, command, json, stop}
 }
 
+test('ao status --brief 隔离外部 GIT_DIR 并在截断前脱敏项目分支',async t=>{
+  const {root,env,command}=await fixture(t)
+  const prefix='feature/'+'a'.repeat(62)+'/'
+  git(root,['branch','-m',prefix+'ghp_'+'X'.repeat(32)])
+  const other=path.join(root,'other')
+  await mkdir(other)
+  git(other,['init','-b','wrong-project'])
+  env.GIT_DIR=path.join(other,'.git')
+  for(const flags of [[],['--json']]){
+    const {stdout}=await command('status','--brief',...flags)
+    assert.doesNotMatch(stdout,/wrong-project|ghp_|XXX/)
+    const expected=prefix+'[已隐藏]'
+    if(flags.length)assert.equal(JSON.parse(stdout).project.branch,expected)
+    else assert.ok(stdout.includes(expected))
+  }
+})
+
+test('ao status --brief 通过服务精简活动、审批和额度，隔离未授权计划',async t=>{
+  const {root,command,json}=await fixture(t)
+  for(const name of ['guide','help'])assert.ok((await command(name)).stdout.includes('ao status --brief [--json]'))
+  await mkdir(path.join(root,'docs'),{recursive:true})
+  await writeFile(path.join(root,'docs/开发计划.md'),'## 里程碑进度\nprivate-plan-body')
+  const task=await json('create','--title','运行任务','--prompt','fixture','--accept','fixture')
+  const db=openDatabase(root),at=new Date().toISOString()
+  try {
+    db.prepare("UPDATE tasks SET status='running',title=?,prompt=? WHERE id=?")
+      .run('运行任务 password=hidden-value '+'长'.repeat(500),'private-prompt'.repeat(5000),task.id)
+    db.prepare('INSERT INTO attempts(id,taskId,createdAt) VALUES(?,?,?)').run('attempt-brief',task.id,at)
+    db.prepare('INSERT INTO runs(id,taskId,attemptId,status,profile,sessionId,cwd,branch,startedAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run('run-brief',task.id,'attempt-brief','waiting_user',JSON.stringify({id:'codex',adapter:'codex'}),'private-session',root,'main',at,at)
+    db.prepare('INSERT INTO requests(runId,id,data) VALUES(?,?,?)').run('run-brief','req',JSON.stringify({requestId:'req',question:'private-question'}))
+    const config=db.prepare('INSERT OR REPLACE INTO config(key,value) VALUES(?,?)')
+    config.run('quota',JSON.stringify({codex:{usedPercent:37,message:'private-quota'}}))
+    config.run('bridge',JSON.stringify({health:'missing_service',message:'private-bridge'}))
+  } finally {db.close()}
+  const human=(await command('status','--brief')).stdout
+  const raw=(await command('status','--brief','--json')).stdout
+  for(const output of [human,raw]){
+    assert.ok(Buffer.byteLength(output)<4096)
+    assert.doesNotMatch(output,/private-|hidden-value/)
+    for(const token of ['main',task.id,'运行任务','run-brief','waiting_user','codex','external_unapproved','missing_service','37'])assert.ok(output.includes(token),token)
+  }
+  assert.match(human,/待审批 1/)
+  assert.match(human,/非阻塞/)
+  const view=JSON.parse(raw)
+  assert.equal(view.project.branch,'main')
+  assert.equal(view.project.draining,false)
+  assert.equal(view.pendingRequests,1)
+  assert.equal(view.counts.running,1)
+  assert.equal(view.workers.length,1)
+  assert.equal(view.milestones.counts,undefined)
+  assert.ok((await json('status')).tasks[0].prompt.includes('private-prompt'))
+})
+
+test('M19 CLI 短指南、受控维护和简报隔离', async t => {
+  const {root,command,json}=await fixture(t)
+  const guide=(await command('guide')).stdout
+  for(const word of ['review','assurance','accept','merge-gate','milestones','--file','--stdin']) assert.ok(guide.includes(word))
+  assert.match((await command('help')).stdout,/ao guide/)
+  await writeFile(path.join(root,'stages.json'),JSON.stringify([{id:'M01',title:'起步'}]))
+  await json('milestones','init','--file','stages.json','--version','v1.0')
+  await json('milestones','update','M01','--title','阶段一','--current','--tasks','T-a,T-b','--expected-revision','1')
+  const model=await json('milestones')
+  assert.equal(model.currentId,'M01')
+  assert.equal((await json('status','--brief','--json')).milestones.counts.total,1)
+  assert.deepEqual(model.stages[0].taskIds,['T-a','T-b'])
+  assert.ok((await json('brief','--json')).changes.changes.some((c:any)=>c.path==='docs/开发计划.md'))
+  const db=openDatabase(root)
+  try {
+    db.prepare("INSERT INTO config(key,value) VALUES('frozen','true')").run()
+    assert.equal((await json('milestones','update','M01','--remaining','待撤销')).deferred,true)
+    const {revision,queueId}=await json('milestones','pending')
+    assert.equal((await json('milestones','discard','--expected-revision',String(revision),'--queue-id',queueId)).discarded,1)
+    db.prepare("DELETE FROM config WHERE key='frozen'").run()
+  } finally {db.close()}
+  const file=path.join(root,'docs/开发计划.md')
+  const token='private-'+Date.now()
+  await writeFile(file,readFileSync(file,'utf8').replace('阶段一',token))
+  for(const view of [await json('milestones'),(await json('brief','--json')).milestones]){
+    assert.equal(view.ownership.status,'external_unapproved')
+    assert.ok(!JSON.stringify(view).includes(token))
+  }
+  const brief=(await command('brief')).stdout
+  assert.match(brief,/external_unapproved/)
+  assert.ok(!brief.includes(token))
+  await json('milestones','adopt','--mode','readonly_display','--ids','M01')
+  assert.equal((await json('milestones')).stages[0].title,token)
+})
+
 function openDatabase(root: string) {
   const db = new DatabaseSync(path.join(root, '.ao', 'state.sqlite'))
   db.exec('PRAGMA busy_timeout=4000')
@@ -123,7 +212,7 @@ async function fakeService(t: TestContext, handle: (request: any, socket: Socket
       if (end < 0) return
       const request = JSON.parse(data.slice(0, end))
       if (handle(request, socket)) return
-      socket.end(JSON.stringify({ok:true, value:{version:1,root:realpathSync(root)}}) + '\n')
+      socket.end(JSON.stringify({ok:true, value:{version:1,root:realpathSync(root),enabledFeatures:[repositoryVerificationFeature]}}) + '\n')
     })
   })
   server = listening
@@ -598,7 +687,7 @@ test('ao checkpoint --json 保持既有检查点结构', {timeout:60000}, async 
   assert.ok('milestones' in checkpoint)
 })
 
-test('ao task 服务离线时只提示启动服务且不改写在途 Run 与待审批', {timeout:60000}, async t => {
+test('ao task 和 status --brief 服务离线时只提示启动服务且不改写在途 Run 与待审批', {timeout:60000}, async t => {
   const io = await fixture(t)
   const task = await io.json('create', '--title', '离线只读', '--prompt', 'fixture', '--accept', 'fixture')
   const at = '2026-12-04T00:00:00.000Z'
@@ -625,17 +714,20 @@ test('ao task 服务离线时只提示启动服务且不改写在途 Run 与待�
     } finally {stateDb.close()}
   }
   const before = readState()
-  await assert.rejects(io.command('task', task.id, '--json'), (error: any) => {
-    assert.equal(error.code, 1)
-    assert.equal(String(error.stdout ?? '').trim(), '')
-    const lines = String(error.stderr ?? '').trim().split(/\r?\n/)
-    assert.equal(lines.length, 1)
-    assert.match(lines[0], /项目服务当前离线/)
-    assert.match(lines[0], /不会自动启动服务/)
-    assert.match(lines[0], /请先启动服务/)
-    return true
-  })
-  assert.deepEqual(readState(), before)
+  for(const args of [['task',task.id,'--json'],['status','--brief'],['status','--brief','--json']]){
+    await assert.rejects(io.command(...args), (error: any) => {
+      assert.equal(error.code, 1)
+      assert.equal(String(error.stdout ?? '').trim(), '')
+      const lines = String(error.stderr ?? '').trim().split(/\r?\n/)
+      assert.equal(lines.length, 1)
+      assert.match(lines[0], /项目服务当前离线/)
+      assert.match(lines[0], /不会自动启动服务/)
+      assert.match(lines[0], /请先启动服务/)
+      return true
+    })
+    await assert.rejects(call(io.root,'ping',{},500))
+    assert.deepEqual(readState(), before)
+  }
 })
 
 test('M12-04d CLI 送审保留完整范围意图，沿用 Core 的清空、重放和审查子单约束',{timeout:120000},async t=>{
@@ -752,24 +844,45 @@ test('GA-01 R2: CLI and desktop transport only send queries and shutdown to an o
   assert.ok(seen.every(method=>method==='ping'))
   seen.length=0
   const desktop=bindProject(root)
-  const writes=['task.accept','task.verify','task.review','assurance.request','assurance.retry','workflow.retry','run.sync',
+  const blocked=['snapshot','task.accept','task.verify','task.review','assurance.request','assurance.retry','workflow.retry','run.sync',
     'task.dispatch','task.resume','task.changes','task.steer','task.handoff','run.answer','shutdown.cancel',
     'task.create','policy.save','project.settings','publication.resolve','future.write']
-  for(const method of writes) {
+  for(const method of blocked) {
     await assert.rejects(desktop.call(method,{}),{code:'AO_PROTOCOL_VERSION',message:/缺少 GA-01.*重启/})
   }
-  assert.equal(seen.length,writes.length)
+  assert.equal(seen.length,blocked.length)
   assert.ok(seen.every(method=>method==='ping'))
   seen.length=0
   assert.equal((await desktop.call('ping')).version,1)
   for(const [method,params] of [
-    ['snapshot',{}],['publication.inspect',{operationId:'existing'}],['operation.status',{requestId:'existing'}],
+    ['publication.inspect',{operationId:'existing'}],['operation.status',{requestId:'existing'}],
     ['shutdown',{mode:'stop'}],['shutdown',{mode:'drain'}]
   ] as const) {
     assert.deepEqual(await desktop.call(method,params),{state:'interrupted'})
   }
-  assert.deepEqual(seen,['ping','ping','snapshot','ping','publication.inspect','ping','operation.status',
+  assert.deepEqual(seen,['ping','ping','publication.inspect','ping','operation.status',
     'ping','shutdown','ping','shutdown'])
+})
+
+test('M20 v1.0.0 (0854098) cannot receive unsafe operations',async t=>{
+  const seen:string[]=[]
+  let root=''
+  const enabledFeatures=['snapshot.narrow','architecture.business','shutdown.drain-v2','operations.long-v1','repository.verification-v1']
+  const io=await fakeService(t,(req,socket)=>{
+    seen.push(req.method)
+    socket.end(JSON.stringify({ok:true,value:{root,version:1,enabledFeatures}})+'\n')
+    return true
+  })
+  root=realpathSync(io.root)
+  const desktop=bindProject(root)
+  for(const method of ['task.accept','task.verify','task.mergeGate','snapshot','snapshot.summary','snapshot.delta','docs.read',
+    'milestones.state','milestones.brief','milestones.init','milestones.adopt','milestones.update','milestones.flush',
+    'milestones.pending','milestones.discard'])
+    await assert.rejects(desktop.call(method,{}),{code:'AO_PROTOCOL_VERSION'})
+  for(const params of [{manualAcceptance:false},{mergeHold:true},{reason:'hold'},{deliveryMode:'strict'}])
+    await assert.rejects(desktop.call('task.create',params),{code:'AO_PROTOCOL_VERSION'})
+  await assert.rejects(desktop.call('policy.save',{manualAcceptance:false}),{code:'AO_PROTOCOL_VERSION'})
+  assert.deepEqual(seen,Array(20).fill('ping'))
 })
 
 test('B-07 CLI reports a lost accept reply and queries the same ID without a second mutation',{timeout:60000},async t=>{
@@ -777,7 +890,7 @@ test('B-07 CLI reports a lost accept reply and queries the same ID without a sec
   let root=''
   const io=await fakeService(t,(req,socket)=>{
     if(req.method==='ping'){
-      socket.end(JSON.stringify({ok:true,value:{root:realpathSync(root),version:1,enabledFeatures:['operations.long-v1',repositoryVerificationFeature]}})+'\n')
+      socket.end(JSON.stringify({ok:true,value:{root:realpathSync(root),version:1,enabledFeatures:['operations.long-v1',repositoryVerificationFeature,'delivery.merge-gate-v1']}})+'\n')
       return true
     }
     seen.push(req)
@@ -804,7 +917,7 @@ test('B-07 budget and uncertainty cover all three long commands only after proje
     assert.ok(budget>60_000)
     const send=async(name:string,params:any,timeout:number)=>{
       seen.push([name,params,timeout])
-      if(name==='ping')return {root,version:1,enabledFeatures:['operations.long-v1',repositoryVerificationFeature]}
+      if(name==='ping')return {root,version:1,enabledFeatures:['operations.long-v1',repositoryVerificationFeature,'delivery.merge-gate-v1']}
       throw Object.assign(Error('timed out'),{code:'AO_TIMEOUT'})
     }
     await assert.rejects(requestAfterProjectHandshake(root,method,{operationContract:1,requestId:'b07-timeout'},budget,send),
@@ -918,4 +1031,18 @@ test('GA-UX create 支持 --prompt-file / --accept-file 保留换行，缺失 --
   const created = await io.json('create', '--title', '多行工单', '--prompt-file', promptFile, '--accept-file', acceptFile)
   assert.equal(created.prompt, '第一行说明\n第二行保留换行')
   assert.equal(created.acceptance, '1. 断言一\n2. 断言二')
+})
+
+test('主控 CLI 选择模式并独立设置、读回和解除合入限制',async t=>{
+  const {json}=await fixture(t)
+  const task=await json('create','--title','gate','--prompt','test','--accept','ok','--delivery-mode','fast','--hold-merge','等我验收')
+  assert.equal(task.deliveryMode,'fast')
+  assert.equal((await json('edit',task.id,'--revision',String(task.revision),'--delivery-mode','strict')).deliveryMode,'strict')
+  const gate=(...args:string[])=>json('merge-gate',task.id,...args)
+  assert.equal((await gate()).reason,'等我验收')
+  assert.equal((await gate('--manual-acceptance','on')).mergeHold,true)
+  assert.equal((await gate('--release-merge')).automatic,false)
+  assert.equal((await gate('--manual-acceptance','off')).automatic,true)
+  assert.equal((await gate('--hold-merge','先别合')).mergeHold,true)
+  assert.equal((await gate()).automatic,false)
 })

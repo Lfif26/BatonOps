@@ -458,7 +458,7 @@ test('Core summary/delta round-trip matches fresh views and preserves legacy sna
   const legacy = wire(await core.request('snapshot', {}, observer))
   const compact = await summary()
   assert.deepEqual(Object.keys(legacy).sort(),
-    ['project', 'tasks', 'milestones', 'lastAcceptance', 'runs', 'events', 'profiles', 'plugins', 'modules', 'quota', 'usage', 'bridge'].sort())
+    ['project', 'tasks', 'milestones', 'lastAcceptance', 'runs', 'events', 'profiles', 'plugins', 'modules', 'quota', 'usage', 'bridge', 'supervisor'].sort())
   assert.equal(legacy.tasks.find(row => row.id === first.id).prompt, prompt)
   assert.ok(legacy.runs.find(row => row.id === firstRun.id).result.endsWith(long))
   assert.equal(legacy.events.some(row => row.seq === oldEvent), false)

@@ -7,9 +7,10 @@ import {listModules} from './modules.ts'
 import {readTaskWorkflow} from './task-management.ts'
 import {nonempty,now,type Store} from './store.ts'
 import {recordRepairOverride,repairReviewGate} from './repair-limits.ts'
-import {normalizeScopeNote} from './assurance.ts'
+import {normalizeScopeNote,normalizeScopeNoteForStorage} from './assurance.ts'
+import {decodeStoredText} from './snapshot-summary.ts'
 import {isSharedReadonly} from './isolation-policy.ts'
-import {runtimePolicy} from './runtime-policy.ts'
+import {runtimePolicy,mergeGate} from './runtime-policy.ts'
 
 export const acceptancePlan=(s:Store,id:string)=>s.get('assurance.plan.'+id)
 const tag=(value:string)=>createHash('sha256').update(value).digest('hex').slice(0,18)
@@ -41,7 +42,7 @@ function acceptanceIntent(s:Store,input:any) {
   const task=s.task(nonempty(input.id,'来源工单')), run=s.latest(task.id)
   const key=nonempty(input.requestId,'操作 ID')
   if(key.length>160 || !['quality','integrate'].includes(input.mode)) throw Error('验收操作无效')
-  const requestedScopeNote=normalizeScopeNote(input.scopeNote)
+  const requestedScope=normalizeScopeNoteForStorage(input.scopeNote)
   // Bind the full trimmed intent before redaction and truncation can make different notes look alike.
   const intentFingerprint=createHash('sha256')
     .update(JSON.stringify([task.id,input.mode,input.scopeNote?.trim()||null])).digest('hex')
@@ -49,10 +50,10 @@ function acceptanceIntent(s:Store,input:any) {
   const replayMatches=(before:any)=>{
     if(!before) return false
     const matchesIntent=before.intentFingerprint===undefined
-      ? before.scopeNote===undefined && !requestedScopeNote
+      ? before.scopeNote===undefined && !requestedScope.display
       : before.intentFingerprint===intentFingerprint
     // Omission and blank share the legacy fingerprint, but only omission can inherit a note.
-    const clearsSavedScope=before.scopeNote!==undefined && input.scopeNote!==undefined && requestedScopeNote===undefined
+    const clearsSavedScope=before.scopeNote!==undefined && input.scopeNote!==undefined && requestedScope.display===undefined
     if(before.id!==task.id || before.mode!==input.mode || !matchesIntent || clearsSavedScope)
       throw Error('不同的验收操作不能共用一个请求 ID（工单、模式或 scopeNote 不一致）')
     return true
@@ -77,7 +78,7 @@ function acceptanceIntent(s:Store,input:any) {
     for(const role of needed) if(!modules.find(m=>m.id===role)?.enabled) throw Error('请在项目架构中启用'+(role==='review'?'质量验收（代码审查）':'Git 集成')+'角色')
     return current
   }
-  return {task,run,key,receipt,replay,validate,requestedScopeNote,intentFingerprint}
+  return {task,run,key,receipt,replay,validate,requestedScope,intentFingerprint}
 }
 
 function registerAcceptance(s:Store,input:any,intent:ReturnType<typeof acceptanceIntent>,
@@ -85,7 +86,7 @@ function registerAcceptance(s:Store,input:any,intent:ReturnType<typeof acceptanc
   guard?.()
   const replay=intent.replay()
   if(replay!==undefined) return replay
-  const {run,key,receipt,requestedScopeNote,intentFingerprint}=intent
+  const {run,key,receipt,requestedScope,intentFingerprint}=intent
   const task=intent.validate()
   if(target!==run.target) throw Error('请切回工单的集成分支 '+run.target)
   // 用刚刚算出的同一份 revision 判定，避免界面看到一版、请求又换成另一版。
@@ -94,7 +95,9 @@ function registerAcceptance(s:Store,input:any,intent:ReturnType<typeof acceptanc
   const previous=acceptancePlan(s,task.id)
   const source=run.id+' '+revision
   const ids:Record<string,string>={review:'quality-'+tag(source)}
-  const integrate=input.mode==='integrate' || !!(previous?.integrate && previous.revision===revision && previous.targetHead===targetHead)
+  const integrate=mergeGate(s,task.id).automatic && (input.mode==='integrate' ||
+    !!(previous?.integrate && previous.runId===run.id && previous.revision===revision &&
+      previous.target===target && previous.targetHead===targetHead))
   if(integrate) ids.git='integrate-'+tag(source+' '+targetHead)
   const steps=readTaskWorkflow(task.workflow), superseded=Object.values(previous?.steps??{}).filter(id=>!Object.values(ids).includes(String(id)))
   for(const step of steps) if(step.moduleId==='review' && step.snapshot?.revision &&
@@ -112,8 +115,17 @@ function registerAcceptance(s:Store,input:any,intent:ReturnType<typeof acceptanc
     const current=intent.validate()
     const existingPlan=acceptancePlan(s,task.id)
     const existingScopeNote=normalizeScopeNote(existingPlan?.scopeNote)
-    const scopeNote=input.scopeNote===undefined && existingPlan?.runId===run.id && existingPlan.revision===revision
-      ? existingScopeNote : requestedScopeNote
+    const scopeKey='assurance.planScopeStored.'+task.id
+    let resolved=requestedScope
+    if(input.scopeNote===undefined && existingPlan?.runId===run.id && existingPlan.revision===revision) {
+      const saved=s.get(scopeKey)
+      resolved=saved?.runId===run.id && saved.revision===revision && saved.display===existingPlan.scopeNote &&
+        typeof saved.stored==='string' && decodeStoredText(saved.stored)===existingScopeNote
+        ? {display:existingScopeNote,stored:saved.stored}
+        // A legacy plan has already fixed the role's display scope. Only its event needs conservative redaction.
+        : {display:existingScopeNote,stored:normalizeScopeNoteForStorage(existingPlan.scopeNote).stored}
+    }
+    const scopeNote=resolved.display
     // The role's prompt is fixed when its child task is created.
     if(readTaskWorkflow(current.workflow).some(step=>step.id===ids.review && step.childTaskId) &&
       existingScopeNote!==scopeNote)
@@ -122,10 +134,13 @@ function registerAcceptance(s:Store,input:any,intent:ReturnType<typeof acceptanc
     for(const step of steps)if(step.childTaskId && superseded.includes(step.id) && Object.values(previous?.steps??{}).includes(step.id))
       supersedeRole(s,step.childTaskId,task.id)
     s.set('assurance.plan.'+task.id,plan)
+    s.set(scopeKey,resolved.stored!==undefined && decodeStoredText(resolved.stored)===scopeNote
+      ? {runId:run.id,revision,display:scopeNote,stored:resolved.stored} : null)
     s.set(receipt,{id:task.id,mode:input.mode,scopeNote,intentFingerprint})
     s.set('assurance.requestBinding.'+key,{runId:run.id,revision})
     s.db.prepare('UPDATE tasks SET workflow=?,updatedAt=? WHERE id=?').run(JSON.stringify(next),now(),task.id)
-    s.event('assurance.requested',integrate?'已授权质量通过后由 Git 角色集成这一版交付':'已交给质量验收角色',task.id,run.id,{revision,targetHead,roles:Object.keys(ids),integrate,scopeNote})
+    s.event('assurance.requested',integrate?'已授权质量通过后由 Git 角色集成这一版交付':'已交给质量验收角色',task.id,run.id,
+      {revision,targetHead,roles:Object.keys(ids),integrate,scopeNote:resolved.stored})
     recordRepairOverride(s,repairDecision,input.repairOverride?.note)
     return plan
   })

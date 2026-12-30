@@ -63,6 +63,7 @@
       if (typeof field === 'string') result[key] = text(field, limit)
       else if (typeof field === 'number' && Number.isFinite(field)) result[key] = field
     }
+    if (value.adapter === 'acp' && value.acpMode === 'auto') result.acpMode = 'auto'
     return result
   }
 
@@ -233,7 +234,14 @@
   }
 
   function approvalReviewer(profile) {
+    if (profile?.adapter === 'acp' && profile.acpMode === 'auto') return 'acp_auto'
     return supportsAutoApproval(profile) && profile.approvalsReviewer === 'auto_review' ? 'auto_review' : 'user'
+  }
+
+  function approvalLabel(profile) {
+    const reviewer = approvalReviewer(profile)
+    if (reviewer === 'acp_auto') return profile.permissionMode === 'read-only' ? 'ACP 自动模式（只读权限生效）' : 'ACP 自动批准'
+    return reviewer === 'auto_review' ? 'Codex 帮我批准（消耗少量 GPT 额度）' : '调度审批'
   }
 
   function profileById(state, id) {
@@ -347,6 +355,7 @@
     const kind = mode === 'copy' || mode === 'create' ? mode : 'edit'
     const source = safeProfile(profile || {})
     const draft = Object.assign({}, source)
+    if (approvalReviewer(source) === 'acp_auto') draft.approvalsReviewer = 'acp_auto'
     const settings = options && typeof options === 'object' ? options : {}
     if (kind === 'copy') {
       draft.id = trimmed(settings.id, 80) || uniqueId((source.id || 'profile') + '-copy', state || {})
@@ -379,7 +388,8 @@
     if (draft.permissionMode === 'read-only' || draft.permissionMode === 'workspace-write') {
       payload.permissionMode = draft.permissionMode
     }
-    payload.approvalsReviewer = approvalReviewer(draft)
+    payload.approvalsReviewer = supportsAutoApproval(draft) && draft.approvalsReviewer === 'auto_review' ? 'auto_review' : 'user'
+    if (draft.approvalsReviewer === 'acp_auto' && approvalReviewer(draft) === 'acp_auto') payload.acpMode = 'auto'
     if (['inherit', 'worktree', 'shared-readonly'].includes(draft.isolation)) {
       payload.isolation = draft.isolation
     }
@@ -619,6 +629,7 @@
     }
 
     function renderMain() {
+      ctx.onProfilesList?.()
       const state = view.state
       container.replaceChildren()
       container.append(el('p', '保存会记录修订与来源。新执行按执行配置的角色读取当前提示词，已开始的执行继续使用当时的快照。', 'subtle'))
@@ -658,7 +669,7 @@
           ['适配器', profile.adapter || '未设置'],
           ['模型 / 思考', [profile.model, profile.effort].filter(Boolean).join(' · ') || '沿用 Harness 默认'],
           ['权限', profile.permissionMode === 'read-only' ? '只读' : profile.permissionMode === 'workspace-write' ? '允许工作区内修改' : '沿用项目默认'],
-          ['审批方式', approvalReviewer(profile) === 'auto_review' ? 'Codex 帮我批准（消耗少量 GPT 额度）' : '调度审批'],
+          ['审批方式', approvalLabel(profile)],
           ['Git 隔离', isolationLabel(profile.isolation)],
           ['超时', Number.isFinite(profile.timeoutMs) ? profile.timeoutMs + ' ms' : '未设置'],
           ['并发', Number.isFinite(profile.maxConcurrency) ? profile.maxConcurrency + ' 个' : '未设置'],
@@ -910,12 +921,25 @@
       permission.control.value = draft.permissionMode === 'read-only' ? 'read-only' : 'workspace-write'
       const approval = field('审批方式', 'select')
       approval.control.add(new Option('调度审批（默认）', 'user'))
-      approval.control.add(new Option('Codex 帮我批准（消耗少量 GPT 额度）', 'auto_review'))
-      approval.control.value = draft.approvalsReviewer === 'auto_review' ? 'auto_review' : 'user'
+      const codexAuto = new Option('Codex 帮我批准（消耗少量 GPT 额度）', 'auto_review')
+      approval.control.add(codexAuto)
+      const acpAuto = approvalReviewer(draft) === 'acp_auto' ? new Option(approvalLabel(draft), 'acp_auto') : null
+      if (acpAuto) approval.control.add(acpAuto)
+      approval.control.value = approvalReviewer(draft)
       const approvalNote = el('p', '', 'subtle')
       const syncApproval = () => {
-        const allowed = supportsAutoApproval({adapter: adapter.value, permissionMode: permission.control.value})
-        if (!allowed) approval.control.value = 'user'
+        const current = {adapter: adapter.value, permissionMode: permission.control.value, acpMode: draft.acpMode}
+        const codexAllowed = supportsAutoApproval(current)
+        const acpAllowed = Boolean(acpAuto) && current.adapter === 'acp'
+        codexAuto.disabled = !codexAllowed
+        if (acpAuto) {
+          acpAuto.disabled = !acpAllowed
+          acpAuto.hidden = !acpAllowed
+          if (acpAllowed) acpAuto.text = approvalLabel(current)
+        }
+        if ((approval.control.value === 'auto_review' && !codexAllowed) ||
+            (approval.control.value === 'acp_auto' && !acpAllowed)) approval.control.value = 'user'
+        const allowed = codexAllowed || acpAllowed
         approval.control.disabled = view.busy || !allowed
         approvalNote.hidden = view.busy || allowed
         approvalNote.textContent = allowed ? ''

@@ -416,3 +416,64 @@ test('共享只读交付不自动送质量审查，也不建立角色计划', as
   const skipped = core.store.events(0, task.id, 1000).find((event: any) => event.type === 'quality.auto.skipped')
   assert.match(skipped.message, /共享只读/)
 })
+
+test('P1-01: ACP 只读配置不得获得 shared-readonly 共享项目根资格，必须强制落入独立工作树', async t => {
+  const root = await project('ao-isolation-acp')
+
+  // 1. isolation-policy 直接校验：即使 ACP 声明 read-only 能力，也必须拒绝 shared-readonly
+  const acpProfile: RunContext['profile'] = {
+    id: 'acp-ro',
+    name: 'ACP 只读',
+    adapter: 'acp',
+    permissionMode: 'read-only',
+    isolation: 'shared-readonly',
+  }
+  const direct = checkSharedReadonly({root, taskKind: 'worker', profile: acpProfile, capabilities: ['read-only']})
+  assert.equal(direct.ok, false)
+  if (!direct.ok) assert.match(direct.reason, /ACP|独立工作树/)
+
+  // 2. Core 端到端校验：即使项目策略与执行配置均要求 shared-readonly 且 ACP probe 声明 read-only，Core 仍强制走 worktree
+  const seenCwds: string[] = []
+  const plugins = new Registry()
+  plugins.modules.set('acp', {
+    id: 'acp',
+    title: 'ACP isolation fixture',
+    probe: async () => ({available: true, capabilities: ['session', 'read-only', 'workspace-write']}),
+    run: async ctx => {
+      seenCwds.push(ctx.cwd)
+      return {text: 'acp readonly ok', sessionId: 'acp-iso-1'}
+    },
+  })
+  const core = new Core(root, plugins)
+  t.after(async () => {
+    await closeCore(core)
+    try { rmSync(root, {recursive: true, force: true, maxRetries: 10, retryDelay: 50}) } catch {}
+  })
+
+  await core.request('policy.save', {isolation: 'shared-readonly'})
+  await core.request('profile.save', {
+    id: 'acp-ro',
+    name: 'ACP 只读审计',
+    adapter: 'acp',
+    permissionMode: 'read-only',
+    isolation: 'shared-readonly',
+  })
+
+  const task = await core.request('task.create', {
+    title: 'ACP 只读强制隔离',
+    prompt: '只读检查项目',
+    acceptance: '必须落入独立工作树',
+    profileId: 'acp-ro',
+  })
+  await core.request('task.dispatch', {id: task.id})
+  await waitFor(() => core.store.task(task.id).status === 'review', 'ACP 只读任务完成')
+
+  const run = core.store.latest(task.id)
+  assert.equal(run.isolation, 'worktree')
+  assert.match(String(run.isolationReason ?? ''), /ACP|独立工作树/)
+  assert.notEqual(path.resolve(run.cwd), path.resolve(root))
+  assert.ok(run.cwd.includes(path.join('.ao', 'worktrees')))
+  assert.equal(seenCwds.length, 1)
+  assert.notEqual(path.resolve(seenCwds[0]), path.resolve(root))
+  assert.notEqual(git(root, ['branch', '--list', 'ao/*']), '')
+})

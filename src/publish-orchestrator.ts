@@ -7,9 +7,9 @@ import { documentPathsFromGitDiff, documentSettings, recordDocumentPaths } from 
 import { listModules } from './modules.ts'
 import { PublishJournal, type GitPublisher, type PreGitFailure, type PublishGrant,
   type PublishOperation, type PublishResult, type SqlRecorder } from './publish-journal.ts'
-import { now, redact, type Store } from './store.ts'
+import { clipEventText, now, redact, type Store } from './store.ts'
 import { redactSupervisorCredential } from './supervisor-credential.ts'
-import { redactUrlUserinfo } from './snapshot-summary.ts'
+import { decodeStoredText, maskLegacyStoredTail, redactUrlUserinfo } from './snapshot-summary.ts'
 import { manualBasis, RepositoryVerificationRequired, withVerificationLibraries,
   type ManualVerificationBinding } from './repository-verification.ts'
 
@@ -348,9 +348,10 @@ export function createPublishOrchestrator(options: PublishOrchestratorOptions) {
       const publication = {operationId: op.operationId, deliveryKey: op.deliveryKey, taskRevision: op.taskRevision,
         runId: op.runId, targetRef: proof.targetRef, oldRef: proof.oldRef, newRef: proof.newRef}
       const note = sql.prepare('SELECT summary FROM publish_acceptance_notes WHERE operationId=?').get(op.operationId)
-      const summary = note === undefined ? undefined : String(note.summary)
+      const summary = note === undefined ? undefined : maskLegacyStoredTail(String(note.summary))
       const accepted = insert.run(at, op.taskId, op.runId, 'task.accepted',
-        transitioned ? (summary ?? '已验收程序化发布') : '已补记历史 Git 发布，未验收当前工单',
+        transitioned ? (summary === undefined ? '已验收程序化发布' : clipEventText(summary, 20000))
+          : '已补记历史 Git 发布，未验收当前工单',
         JSON.stringify({...publication, commit: proof.sourceCommit, merged: proof.newRef,
           projectCommit: proof.newRef, changed, mergedTree: proof.mergedTree,
           reviewedRevision: op.sourceHead + '/' + op.sourceTree, historicalOnly: !transitioned}))
@@ -372,7 +373,7 @@ export function createPublishOrchestrator(options: PublishOrchestratorOptions) {
         docJobKey = 'docs:publish:' + op.operationId
         const payload = JSON.parse(String(doc.payload))
         payload.source.commit = proof.newRef
-        if (transitioned && summary !== undefined) payload.source.result = summary.slice(0, 18000)
+        if (transitioned && summary !== undefined) payload.source.result = decodeStoredText(summary).slice(0, 18000)
         const job = sql.prepare("INSERT INTO moduleJobs(id,moduleId,sourceTaskId,payload,state,createdAt) "
           + "VALUES(?,'docs',?,?,'pending',?) ON CONFLICT(id) DO NOTHING")
           .run(docJobKey, op.taskId, JSON.stringify(payload), at)
@@ -404,7 +405,7 @@ export function createPublishOrchestrator(options: PublishOrchestratorOptions) {
       throw new TypeError('Publication requires an explicit target branch and exact target/source Git IDs.')
     }
     const canonicalRepoId = await resolveCanonicalRepoId(repoRoot)
-    const safeSummary = summary === undefined ? undefined : redactUrlUserinfo(redact(summary)).slice(0, 20000)
+    const safeSummary = summary === undefined ? undefined : clipEventText(summary, 20000)
     const grant = Object.freeze({requestId, canonicalRepoId, projectId, taskId, taskRevision, runId, sourceHead,
       sourceTree, base, targetBranch, expectedTargetHead, bindingRevision})
     return {grant, summary: safeSummary}

@@ -5,6 +5,8 @@
 ;(function (root) {
   const EMPTY_TEXT = '还没有任务，可新建第一张工单。'
   const SVG_NS = 'http://www.w3.org/2000/svg'
+  const LAYOUT_RETRY_DELAY_MS = 16
+  const LAYOUT_RETRY_LIMIT = 6
   const defaultStatusLabel = status => status || '未知'
   const wiredContainers = new WeakSet()
   const graphState = new WeakMap()
@@ -237,12 +239,51 @@
     return button
   }
 
+  function clearLayoutRetry(state) {
+    if (!state) return
+    if (state.retryTimer !== undefined) {
+      clearTimeout(state.retryTimer)
+      state.retryTimer = undefined
+    }
+    state.detachObserver?.disconnect()
+    state.detachObserver = undefined
+  }
+
+  function retryLayout(container, state) {
+    if (state.retryTimer !== undefined) return
+    if (state.layoutRetries >= LAYOUT_RETRY_LIMIT) {
+      clearLayoutRetry(state)
+      return
+    }
+    state.layoutRetries += 1
+    state.retryTimer = setTimeout(() => {
+      state.retryTimer = undefined
+      if (graphState.get(container) === state) drawEdges(container)
+    }, LAYOUT_RETRY_DELAY_MS)
+    // 只在等待布局时监听卸载，避免旧弹窗继续持有补绘定时器。
+    if (!state.detachObserver && typeof MutationObserver === 'function') {
+      state.detachObserver = new MutationObserver(() => {
+        if (!state.canvas.isConnected) clearLayoutRetry(state)
+      })
+      state.detachObserver.observe(container.ownerDocument, {childList: true, subtree: true})
+    }
+  }
+
   function drawEdges(container) {
     const state = graphState.get(container)
     if (!state?.canvas || !state.svg) return
     const {graph, canvas, svg} = state
+    if (!canvas.isConnected) {
+      clearLayoutRetry(state)
+      return
+    }
     const rect = canvas.getBoundingClientRect()
-    if (!rect.width || !rect.height) return
+    if (!rect.width || !rect.height) {
+      retryLayout(container, state)
+      return
+    }
+    clearLayoutRetry(state)
+    state.layoutRetries = 0
     const width = Math.round(rect.width)
     const height = Math.round(rect.height)
     svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height)
@@ -450,8 +491,9 @@
       view.append(scrollBox)
     }
 
+    clearLayoutRetry(graphState.get(container))
     container.replaceChildren(view)
-    graphState.set(container, {graph, canvas, svg})
+    graphState.set(container, {graph, canvas, svg, layoutRetries: 0})
     if (canvas) {
       const nextScroller = view.querySelector('.dep-scroll')
       if (scroll && nextScroller) {
@@ -464,6 +506,7 @@
       }
     }
     wireKeyboard(container)
+    drawEdges(container)
     watchResize(container)
     scheduleDraw(container)
     return view

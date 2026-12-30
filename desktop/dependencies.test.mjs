@@ -5,9 +5,9 @@ import vm from 'node:vm'
 
 const source = await readFile(new URL('dependencies.js', import.meta.url), 'utf8')
 
-function load() {
+function load(globals = {}) {
   const window = {}
-  vm.runInNewContext(source, {window})
+  vm.runInNewContext(source, {window, ...globals})
   return window.boardDependencies
 }
 
@@ -186,4 +186,172 @@ test('刷新签名只在任务内容或选中变化时变化', () => {
   rewired[1].dependencies = []
   assert.notEqual(deps.signature(rewired, 'B'), base)
   assert.equal(deps.signature(undefined, undefined), deps.signature([], undefined))
+})
+
+function layoutFixture(width = 400, height = 200) {
+  const timers = new Map()
+  const frames = []
+  const mutationObservers = new Set()
+  const resizeObservers = new Set()
+  let nextTimer = 0
+
+  class Element {
+    children = []
+    dataset = {}
+    attributes = new Map()
+    parent = null
+    ownerDocument = doc
+
+    get isConnected() { return this === root || this.parent?.isConnected === true }
+    setAttribute(name, value) { this.attributes.set(name, value) }
+    getAttribute(name) { return this.attributes.get(name) ?? null }
+    addEventListener() {}
+    append(...children) {
+      for (const child of children) child.parent = this
+      this.children.push(...children)
+    }
+    replaceChildren(...children) {
+      for (const child of this.children) child.parent = null
+      this.children = []
+      this.append(...children)
+    }
+    contains(node) { return this === node || this.children.some(child => child.contains(node)) }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null }
+    querySelectorAll(selector) {
+      return this.children.flatMap(child => {
+        const matches = '.' + (child.className ?? child.getAttribute('class')) === selector
+        const descendants = child.querySelectorAll(selector)
+        return matches ? [child, ...descendants] : descendants
+      })
+    }
+    getBoundingClientRect() {
+      if (this.className === 'dep-canvas') return {left: 0, top: 0, width, height}
+      assert.equal(this.className, 'dep-node')
+      const left = Number(this.dataset.layer) * 160
+      return {left, right: left + 100, top: 0, height: 40}
+    }
+  }
+
+  const doc = {
+    activeElement: null,
+    defaultView: {requestAnimationFrame: callback => frames.push(callback)},
+    createElement: () => new Element(),
+    createElementNS: () => new Element(),
+    createTextNode: () => new Element()
+  }
+  const root = new Element()
+  const container = new Element()
+  root.append(container)
+
+  const ui = load({
+    setTimeout(callback) {
+      const id = ++nextTimer
+      timers.set(id, callback)
+      return id
+    },
+    clearTimeout: id => timers.delete(id),
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback }
+      observe() { mutationObservers.add(this.callback) }
+      disconnect() { mutationObservers.delete(this.callback) }
+    },
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback }
+      observe() { resizeObservers.add(this.callback) }
+      disconnect() { resizeObservers.delete(this.callback) }
+    }
+  })
+  return {
+    timers, frames, mutationObservers,
+    render: (tasks = [task('A'), task('B', ['A'])]) =>
+      ui.renderDependencyGraph(container, {tasks}).querySelector('.dep-edges'),
+    resize(nextWidth, nextHeight) {
+      width = nextWidth
+      height = nextHeight
+      for (const callback of resizeObservers) callback()
+    },
+    runRetry() {
+      assert.equal(timers.size, 1)
+      const [id, callback] = timers.entries().next().value
+      timers.delete(id)
+      callback()
+    },
+    unmount() {
+      root.replaceChildren()
+      for (const callback of mutationObservers) callback()
+    }
+  }
+}
+
+test('画布初始尺寸就绪时，在首个动画帧前同步绘制依赖连线', () => {
+  const layout = layoutFixture()
+  const svg = layout.render()
+  assert.equal(svg.getAttribute('viewBox'), '0 0 400 200')
+  assert.deepEqual(svg.querySelector('.dep-edge')?.dataset, {from: 'A', to: 'B'})
+  assert.equal(layout.frames.length, 1)
+  assert.equal(layout.timers.size, 0)
+})
+
+test('画布任一尺寸为零时，补偿定时器在布局恢复后独立于动画帧绘制连线', () => {
+  const layout = layoutFixture(0, 0)
+  const svg = layout.render()
+  assert.equal(svg.getAttribute('viewBox'), null)
+
+  layout.resize(400, 0)
+  layout.runRetry()
+  assert.equal(svg.querySelector('.dep-edge'), null)
+
+  layout.resize(400, 200)
+  layout.runRetry()
+  assert.equal(svg.getAttribute('viewBox'), '0 0 400 200')
+  assert.deepEqual(svg.querySelector('.dep-edge')?.dataset, {from: 'A', to: 'B'})
+  assert.equal(layout.frames.length, 1)
+  assert.equal(layout.timers.size, 0)
+  assert.equal(layout.mutationObservers.size, 0)
+})
+
+test('容器卸载时取消待执行的重试，迟到的动画帧也不会重新调度', () => {
+  const layout = layoutFixture(0, 200)
+  const svg = layout.render()
+  assert.equal(layout.timers.size, 1)
+  layout.unmount()
+  assert.equal(layout.timers.size, 0)
+  assert.equal(layout.mutationObservers.size, 0)
+  layout.frames.shift()()
+  assert.equal(layout.timers.size, 0)
+  assert.equal(svg.getAttribute('viewBox'), null)
+})
+
+test('重渲染取消旧画布重试，新画布在动画帧绘制成功后清理其重试', () => {
+  const layout = layoutFixture(400, 0)
+  const oldSvg = layout.render()
+  const [oldTimer] = layout.timers.keys()
+  assert.notEqual(oldTimer, undefined)
+
+  const svg = layout.render([task('B'), task('C', ['B'])])
+  assert.equal(layout.timers.size, 1)
+  assert.equal(layout.timers.has(oldTimer), false)
+  assert.equal(layout.mutationObservers.size, 1)
+  layout.resize(400, 200)
+  layout.frames.shift()()
+  assert.deepEqual(svg.querySelector('.dep-edge')?.dataset, {from: 'B', to: 'C'})
+  assert.equal(oldSvg.getAttribute('viewBox'), null)
+  assert.equal(layout.timers.size, 0)
+  assert.equal(layout.mutationObservers.size, 0)
+})
+
+test('画布一直为零时最多重试六次，后续尺寸变化仍可通过 ResizeObserver 绘制', () => {
+  const layout = layoutFixture(0, 0)
+  const svg = layout.render()
+  for (let retry = 0; retry < 6; retry += 1) layout.runRetry()
+  assert.equal(svg.getAttribute('viewBox'), null)
+  assert.equal(layout.timers.size, 0)
+  assert.equal(layout.mutationObservers.size, 0)
+  layout.frames.shift()()
+  assert.equal(layout.timers.size, 0)
+
+  layout.resize(400, 200)
+  layout.frames.shift()()
+  assert.equal(svg.getAttribute('viewBox'), '0 0 400 200')
+  assert.equal(svg.querySelectorAll('.dep-edge').length, 1)
 })

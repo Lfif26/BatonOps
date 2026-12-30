@@ -7,7 +7,43 @@ import { readFile, readdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import vm from 'node:vm'
-import { checkedCommand, viewCommand } from './bridge.mjs'
+import { snapshotFailure } from './m11-workspace.js'
+import { checkedCommand, viewCommand, cleanText } from './bridge.mjs'
+import { buildSnapshotSummary, snapshotWireViews } from '../src/snapshot-summary.ts'
+
+test('快照业务错误保留摘要并识别 Electron 丢失错误码的超限消息', () => {
+  const message = '摘要工单或待处理请求过多，无法生成安全大小的快照'
+  assert.equal(snapshotFailure(Error('Error invoking remote method: ' + message)), message)
+  assert.equal(snapshotFailure({code:'AO_SERVER_RESPONSE', message:'读取失败\nstack'}), '读取失败')
+  assert.doesNotMatch(snapshotFailure({code:'AO_SERVER_RESPONSE',message:'拒绝 token=private-value'}),/private-value/)
+  assert.equal(snapshotFailure(Error('ECONNRESET')), '')
+})
+
+test('主进程快照错误经过 Electron 消息包装后区分服务拒绝与传输中断', async () => {
+  const source = await readFile(new URL('./main.cjs',import.meta.url),'utf8')
+  const start = source.indexOf('  function handle(name,fn)')
+  const end = source.indexOf('  function board(',start)
+  assert.ok(start >= 0 && end > start)
+  let invoke
+  const handle = vm.runInNewContext(source.slice(start,end)+'\nhandle',{
+    ipcMain:{handle(name,fn){assert.equal(name,'board:call');invoke=fn}},
+    trusted:()=>({}), cleanText,
+  })
+  handle('board:call',async (_,method,code)=>{
+    throw Object.assign(Error('计划读取失败 token=private-value Authorization: Bearer classified\n    at internal (private-file:1)'),{code})
+  })
+  for (const method of ['snapshot.summary','snapshot.delta']) {
+    for (const code of ['AO_SERVER_RESPONSE','ECONNRESET']) {
+      await assert.rejects(invoke({},method,code),error=>{
+        assert.doesNotMatch(error.message,/private-value|classified|internal|private-file|[\r\n]/)
+        const remote = Error("Error invoking remote method 'board:call': "+String(error))
+        if (code === 'AO_SERVER_RESPONSE') assert.match(snapshotFailure(remote),/^计划读取失败 token=\[已隐藏\]/)
+        else assert.equal(snapshotFailure(remote),'')
+        return true
+      })
+    }
+  }
+})
 
 test('the five view reads accept only the declared shape and safe bounds', () => {
   const cursor = {epoch:'服务纪元',seq:Number.MAX_SAFE_INTEGER}
@@ -58,7 +94,7 @@ test('the five view reads accept only the declared shape and safe bounds', () =>
   }
 })
 
-test('all five view reads recursively redact credentials and preserve view fields', () => {
+test('narrow view reads redact credentials and preserve only the appropriate view fields', () => {
   const msg = 'https://user:fixture-url@example.test/path \x42earer fixture-bearer; apiKey="fixture-key" token=fixture-token secret=fixture-secret password=fixture-pass'
   const raw = {cursor:{epoch:'A',seq:9},epoch:'A',highWaterSeq:9,
     tasks:[{id:'T1',title:msg,token:'fixture-value'}],
@@ -67,7 +103,7 @@ test('all five view reads recursively redact credentials and preserve view field
     pendingRequests:[{runId:'R1',requestId:'Q1',request:{options:['accept'],apiKey:'fixture-value'}}],
     graph:{modules:[JSON.parse('{"id":"M1","__proto__":{},"constructor":"fixture-value","authorization":"fixture-value"}')]},
     stages:[{id:'M1',title:'里程碑'}],counts:{tasks:1}}
-  for (const method of ['snapshot.summary','snapshot.delta','snapshot.taskDetail','architecture.business','milestones.state']) {
+  for (const method of ['snapshot.summary','snapshot.delta','snapshot.taskDetail','architecture.business']) {
     const view = viewCommand(method,raw)
     assert.doesNotMatch(JSON.stringify(view),/fixture-|__proto__|constructor|privateKey|authorization/)
     assert.deepEqual(view.cursor,raw.cursor)
@@ -81,6 +117,19 @@ test('all five view reads recursively redact credentials and preserve view field
     assert.deepEqual(view.stages,raw.stages)
     assert.deepEqual(view.counts,raw.counts)
   }
+  const stages = [{id:'M1',title:msg,token:'fixture-value'}], counts = {total:1}
+  const ownership = {status:'managed'}
+  const plan = viewCommand('milestones.state',{...raw,ownership,stages,counts})
+  assert.deepEqual(Object.keys(plan).sort(),['counts','ownership','stages'])
+  assert.deepEqual(plan.ownership,ownership)
+  assert.deepEqual(plan.counts,counts)
+  assert.equal(plan.stages[0].id,'M1')
+  assert.match(plan.stages[0].title,/https:\/\/\[已隐藏\]@example\.test\/path/)
+  assert.doesNotMatch(JSON.stringify(plan),/fixture-|__proto__|constructor|privateKey|authorization/)
+  const old = viewCommand('milestones.state',{...raw,stages,counts})
+  assert.deepEqual(Object.keys(old),['ownership'])
+  assert.equal(old.ownership.status,'unknown')
+  assert.doesNotMatch(JSON.stringify(old),/fixture-|stages|counts|里程碑/)
 })
 
 test('窄读 IPC 完全移除 OpenPGP 私钥装甲正文', () => {
@@ -99,7 +148,8 @@ test('旧版主进程没有 window.projects 时引导页直接回到工作台且
   const code = await readFile(new URL('./onboarding.js',import.meta.url),'utf8')
   const elements = new Map()
   const events = []
-  const makeNode = () => ({hidden:false,disabled:false,textContent:'',title:'',dataset:{},
+  const makeNode = () => ({hidden:false,disabled:false,textContent:'',title:'',dataset:{},setAttribute(){},append(){},after(){},
+    closest:makeNode,querySelector:makeNode,querySelectorAll:()=>[],
     classList:{contains:()=>false,toggle(){},add(){},remove(){}},addEventListener(){},focus(){}})
   const element = id => {
     if (!elements.has(id)) elements.set(id,makeNode())
@@ -107,7 +157,7 @@ test('旧版主进程没有 window.projects 时引导页直接回到工作台且
   }
   const context = {
     window:{matchMedia:()=>({matches:false,addEventListener(){}})},
-    document:{getElementById:element,documentElement:{dataset:{},toggleAttribute(){}},
+    document:{getElementById:element,querySelector:element,querySelectorAll:()=>[],documentElement:{dataset:{},toggleAttribute(){}},
       dispatchEvent:event => {events.push(event);return true},addEventListener(){},createElement:makeNode},
     AOBatonIcons:{icon:makeNode,hydrateIcons(){}},
     CustomEvent,
@@ -149,6 +199,7 @@ function fixture() {
   let pending = true, external = false, questionVersion = 0
   let removed = false
   let moduleEnabled = true
+  let rolePrompt = '初始角色提示词', roleRevision = 1
   const calls = [], timers = []
   const timeout = window.setTimeout.bind(window)
   window.setTimeout = (fn,ms,...args) => {
@@ -170,16 +221,37 @@ function fixture() {
     const run = {id:'R-'+id,taskId:task.id,status:'waiting_user',live:true,sessionId:'S-'+id,
       nativeTurnId:'turn-'+id,profile:{permissionMode:'workspace-write'}}
     const requests = id === 'A' && pending ? [{...question,question:questionVersion ? '同序号审批变化' : question.question}] : []
-    const tasks = [task]
-    if (id === 'A' && external) tasks.push({id:'T-CLI',title:'外部 CLI 自动推单',status:'queued',revision:1})
+    const tasks = [task], runs = [run]
+    if (window.fixture.review) tasks.push({id:'T-review',title:'人工验收夹具',status:'review',revision:1})
+    if (window.fixture.autoAdvancing) {
+      tasks.push(
+        {id:'T-auto-rev',title:'自动审查中夹具',status:'review',revision:1,workflow:[{id:'s1',moduleId:'review',status:'running'}]},
+        {id:'T-rework-parent',title:'返工推进中夹具',status:'review',revision:1},
+        {id:'T-rework-child',title:'返工 · 返工推进中夹具',sourceTaskId:'T-rework-parent',parentId:'T-rework-parent',status:'running',revision:1}
+      )
+    }
+    if (id === 'A' && external) runs.push({id:'R-CLI',taskId:'T-CLI',profileId:'shared',status:'succeeded'})
+    if (id === 'A' && external) tasks.push({id:'T-CLI',title:'外部 CLI 自动推单',status:'done',latestRunId:'R-CLI',revision:1})
+    const bound = id === 'A' && !window.fixture.unboundExternal
+    const externalMeta = id === 'A' && window.fixture.unboundExternal
+      ? {harness:'codex',threadId:'ext-9',link:'codex://threads/ext-9',updatedAt:'2026-12-26T00:00:00Z'} : null
+    const projectSupervisor = bound
+      ? {threadId:'abc',harness:'codex',revision:2,nativeLink:'codex://threads/abc',concurrentNotice:window.fixture.notice}
+      : (id === 'A' ? null : {nativeLink:null,concurrentNotice:window.fixture.notice})
     return {version:1,epoch:'epoch-'+id+epoch,highWaterSeq:seq,cursor:{epoch:'epoch-'+id+epoch,seq,taskOrder:[task.id]},
-      project:{...target(id),permissionMode:'workspace-write'},profiles:[],plugins:[],
+      supervisor:{lastExternalSupervisor:externalMeta,concurrentNotice:window.fixture.notice},
+      project:{...target(id),permissionMode:'workspace-write',appDir:'C:/AO',supervisorControlRevision:4,
+        policy:{strictSupervisorBinding:window.fixture.strict ?? false,
+        lowQuotaPercent:10,quotaIntervalMs:60000,drainTimeoutMs:900000,harnessLimits:{}},
+        supervisor:projectSupervisor},
+      profiles:[{id:'shared',model:'compact-model',permissionMode:'workspace-write'}],plugins:[],
       modules:[{id:'M1',title:'模块一',kind:'optional',enabled:moduleEnabled,revision:7,
         prompt:'升级验收：保留模块提示词',trigger:'manual',profileId:''}],
-      tasks:id === 'A' && removed ? [] : tasks,runs:id === 'A' && removed ? [] : [run],
+      tasks:id === 'A' && removed ? [] : tasks,runs:id === 'A' && removed ? [] : runs,
       pendingRequests:requests,recentEvents:id === 'A' && seq >= 51 ? tail() : [],counts:{pendingRequests:requests.length}}
   }
   window.fixture = {calls,timers,delayDelta:false,failDelta:false,failSnapshot:false,
+    notice:{at:new Date().toISOString(),windowMs:600000},
     idle:true,
     restart() { epoch++; seq=51; this.idle=false },
     restoreA() { removed=false; pending=true; questionVersion=0 },
@@ -193,9 +265,12 @@ function fixture() {
     switch:async id => {project=id;seq=1;return {reloaded:false}},
     probe:async()=>({plugins:[],profiles:[]}),
   }
-  window.board = {async call(method,params = {}) {
+  window.board = {async copyText(text) { window.fixture.copied = text },
+    async openSupervisor(selector) { window.fixture.jumped = selector },
+    async call(method,params = {}) {
     const id = project, data = structuredClone(source(id))
     calls.push({id,method,params})
+    if (method === 'policy.save') { window.fixture.strict=params.strictSupervisorBinding; return true }
     if (method === 'snapshot' && window.fixture.failSnapshot) throw Error('模拟完整快照读取失败')
     if (method === 'snapshot.summary') {
       if (params.recentEventLimit === 0 || params.previewLimit === 32) throw Error('越界复核')
@@ -209,6 +284,7 @@ function fixture() {
       if (!Number.isSafeInteger(params.cursor.seq) || params.cursor.epoch !== data.epoch ||
           params.cursor.seq > data.highWaterSeq) throw Error('游标跨项目或非法')
       if (window.fixture.outage) { window.fixture.outage=false; throw Error('离线') }
+      if (window.fixture.businessError) { window.fixture.businessError=false; throw Error("Error invoking remote method 'board:call': Error: [AO_SERVER_RESPONSE] 测试快照业务错误") }
       if (window.fixture.idle) return {mode:'delta',epoch:data.epoch,fromSeq:params.cursor.seq,highWaterSeq:seq,unchanged:true}
       if (window.fixture.failDelta) {window.fixture.failDelta=false;throw Error('模拟增量中断')}
       if (window.fixture.delayDelta) {
@@ -219,7 +295,7 @@ function fixture() {
         changedTasks:data.tasks,changedRuns:data.runs,removedTaskIds:[],removedRunIds:[],
         taskOrder:data.tasks.map(task=>task.id),runOrder:data.runs.map(run=>run.id),
         recentEventOrder:data.recentEvents.map(e=>e.seq),newEvents:data.recentEvents.filter(e=>e.seq>params.cursor.seq),
-        pendingRequests:data.pendingRequests,counts:data.counts,meta:{project:data.project},
+        pendingRequests:data.pendingRequests,counts:data.counts,meta:{project:data.project,supervisor:data.supervisor},
         nextCursor:{epoch:data.epoch,seq:data.highWaterSeq,taskOrder:data.tasks.map(task=>task.id)}}
     }
     if (method === 'snapshot') {
@@ -239,7 +315,7 @@ function fixture() {
     if (method === 'run.answer') {pending=false;seq++;return {applied:true}}
     if (method === 'architecture.business') return {configured:false,root:data.project.path}
     if (method === 'watchdog.state') return {readOnly:true,entries:[],counts:{longSilence:0,blocked:0,waitingUser:0}}
-    if (method === 'milestones.state') return {currentId:'M11',stages:[{id:'M11',title:'里程碑验收夹具',
+    if (method === 'milestones.state') return {ownership:{status:'managed'},currentId:'M11',stages:[{id:'M11',title:'里程碑验收夹具',
       status:'进行中',tasks:[{id:'T-'+id,title:'定位 '+id,status:'running'}]}],counts:{total:1,inProgress:1}}
     if (method === 'cost.budget.state') return {projectId:id}
     if (method === 'module.save') {
@@ -247,12 +323,34 @@ function fixture() {
       return {id:params.id,title:'模块一',kind:'optional',enabled:moduleEnabled,revision:(params.expectedRevision ?? 0)+1,
         prompt:params.prompt,trigger:params.trigger,profileId:params.profileId}
     }
+    if (method === 'profiles.state') return {
+      profiles:data.profiles,plugins:[],presets:[],rules:[],history:[],defaultProfileId:'shared',
+      roles:[{id:'review',title:'代码审查',prompt:rolePrompt,revision:roleRevision,source:'默认'}]
+    }
+    if (method === 'role.save') {
+      if (window.fixture.failRoleSave) throw Error('模拟角色保存失败')
+      rolePrompt = params.prompt
+      roleRevision++
+      return true
+    }
     if (method === 'task.create') {seq++;return true}
     throw Error('意外调用 '+method)
-  },copyText:async()=>{}}
+  }}
 }
 
-async function exercise() {
+function compactEvidence() {
+  const at = '2026-12-20T10:30:00.002Z'
+  const task = {id:'T-proof',title:'已验收工单',kind:'worker',revision:7,status:'done',updatedAt:at}
+  const run = {id:'R-proof',taskId:task.id,status:'succeeded',target:'main',commitHash:'e'.repeat(40),updatedAt:at}
+  const data = {changed:true,taskRevision:6,runId:run.id,reviewedRevision:'a'.repeat(40)+'/'+'b'.repeat(40),
+    historicalOnly:false,deliveryKey:'delivery',operationId:'publish',commit:run.commitHash,mergedTree:'f'.repeat(40),
+    merged:'d'.repeat(40),targetRef:'refs/heads/main',oldRef:'c'.repeat(40),newRef:'d'.repeat(40),projectCommit:'d'.repeat(40)}
+  const receipt = {seq:1,taskId:task.id,runId:run.id,type:'task.accepted',at,data}
+  const base = buildSnapshotSummary({tasks:[task],runs:[run]})
+  return {views:[...snapshotWireViews(base)].slice(-2),detail:{task,runs:[run],events:{items:[receipt]}}}
+}
+
+async function exercise(evidence) {
   const report = document.body.appendChild(document.createElement('output'))
   report.id = 'm11-result'
   const $ = id=>document.getElementById(id)
@@ -281,6 +379,18 @@ async function exercise() {
     check(!stage.hidden && $('m11-classic').hidden && nav('workbench').getAttribute('aria-current')==='page','默认工作台导航状态错误')
     check(!$('ao-sidebar').hidden && !$('ao-statusbar').hidden,'Opus 5.5 侧栏或状态栏不可见')
     check($('topbar-approval-count').textContent==='1' && !$('active-project-alert').hidden,'未同步顶栏审批')
+    check(nav('inbox-count').textContent==='1' && $('more-tools').hidden,'待办数或折叠初态异常')
+    check(nav('supervisor').hidden && $('topbar-supervisor').hidden && $('supervisor-panel').hidden,'受管入口未隐藏')
+    check(!$('topbar-jump-supervisor').hidden,'合法会话未显示')
+    $('topbar-jump-supervisor').click()
+    check(window.fixture.jumped?.expectedBindingRevision===2 && window.fixture.jumped?.expectedControlRevision===4 &&
+      !Object.hasOwn(window.fixture.jumped,'expectedExternalThreadId'),'已绑定跳转参数错误')
+    check(!$('concurrent-supervisor-notice').hidden,'并发提示未出现')
+    $('dismiss-concurrent').click()
+    check($('concurrent-supervisor-notice').hidden,'并发提示未关闭')
+    $('more-toggle').click()
+    check(!$('more-tools').hidden,'无法展开更多工具')
+    $('more-toggle').click()
     const inspector = stage.querySelector('.ao-inspector-head')
     const detailReads = count('snapshot.taskDetail'), watchdogReads = count('watchdog.state')
     await delay(3300)
@@ -292,6 +402,11 @@ async function exercise() {
     await delay(4200)
     check(!$('create').disabled && !$('topbar-open-supervisor').disabled && !$('bind').disabled &&
       stage.querySelector('.ao-inspector-head')===inspector,'连接恢复后按钮未恢复或重绘了详情')
+    window.fixture.businessError=true
+    $('m11-refresh').click()
+    await wait(()=>shows('测试快照业务错误',$('problem')),'没有显示快照业务错误')
+    $('m11-refresh').click()
+    await wait(()=>$('problem').hidden,'业务错误没有恢复')
     $('approvals').click()
     await wait(()=>shows('A 的问题', inboxDrawer),'局部刷新前缺少待办')
     window.fixture.push()
@@ -308,6 +423,10 @@ async function exercise() {
     $('ao-inbox-drawer-close').click()
 
     // 2. Sidebar collapse + Theme toggle
+    if (innerWidth < 1180) {
+      check($('workbench').dataset.sidebar==='collapsed','小屏未默认折叠')
+      $('sidebar-toggle').click()
+    }
     $('sidebar-toggle').click()
     check($('workbench').dataset.sidebar==='collapsed','侧栏未折叠')
     $('sidebar-toggle').click()
@@ -319,6 +438,7 @@ async function exercise() {
 
     // 3. Task Dependency Graph + Business Architecture direct Sidebar entries
     openNav('flow')
+    check(!$('more-tools').hidden && nav('flow').getAttribute('aria-current')==='page','工具未自动展开')
     await wait(()=>stage.querySelector('.ao-flow-nodes button') && shows('工单 A'),'任务依赖图未挂载')
     ;[...stage.querySelectorAll('.ao-flow-nodes button')].find(b=>b.textContent.includes('工单 A')).click()
     await wait(()=>stage.querySelector('dialog[open]') && shows('工单 ID'),'流程图抽屉未加载')
@@ -372,9 +492,9 @@ async function exercise() {
     await wait(()=>count('snapshot.delta')+count('snapshot.summary')>narrowReads,'工作台刷新未走窄读')
     check(count('snapshot')===0 && !timers.length,'主视图刷新触发了全量快照或 1.5s 轮询')
 
-    // 6. Workbench "+ 新建任务" opens create dialog
-    const wbCreate = [...stage.querySelectorAll('button')].find(b=>b.textContent.includes('新建任务'))
-    check(wbCreate && wbCreate.checkVisibility(),'工作台新建任务按钮不可见')
+    // 6. Workbench "+ 手动建单" opens create dialog
+    const wbCreate = [...stage.querySelectorAll('button')].find(b=>b.textContent.includes('手动建单'))
+    check(wbCreate && wbCreate.checkVisibility(),'工作台手动建单按钮不可见')
     wbCreate.click()
     check($('dialog').open,'新建任务对话框未打开')
     $('dialog').close()
@@ -440,6 +560,7 @@ async function exercise() {
     check(!$('onboarding-window').hidden && !stage.querySelector('.ao-wb-root'),'引导页未销毁挂载视图')
     document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))
     await wait(()=>shows('工单 B'),'关闭引导页未重建当前项目')
+    check($('topbar-jump-supervisor').hidden,'无链接占位')
     check(count('snapshot')===beforeSwitch && !timers.length,'切换后启动了全量轮询')
     window.fixture.restoreA()
     window.fixture.delayDetail=true
@@ -457,6 +578,136 @@ async function exercise() {
     window.fixture.resolveCurrent()
     await wait(()=>!inboxDrawer.querySelector('input[type=radio]') && shows('已解决',inboxDrawer),
       '新增的当前问题终态必须刷新抽屉，即便待办列表没变')
+    const {createWorkbenchView} = await import('./views/workbench-view.js')
+    for (const summary of evidence.views) {
+      const container = document.createElement('div')
+      const view = createWorkbenchView({container,call:async method =>
+        method === 'snapshot.taskDetail' ? evidence.detail : {entries:[]}})
+      try {
+        await view.refresh(summary)
+        view.selectTask(evidence.detail.task.id)
+        await wait(()=>container.querySelector('.ao-pipeline__step:last-child')?.dataset.state === 'passed',
+          '紧凑摘要丢失已合入凭证 compactHistory='+summary.compactHistory)
+        check(container.querySelector('.ao-pipeline__step:last-child').textContent.includes('已合入 main @ddddddd'),
+          '合入目标或提交显示错误')
+      } finally { view.destroy() }
+    }
+    inboxDrawer.close()
+    check($('concurrent-supervisor-notice').hidden,'同一项目忽略的提示再次出现')
+    window.fixture.review=true
+    window.fixture.autoAdvancing=true
+    window.fixture.unboundExternal=true
+    window.fixture.notice={at:new Date().toISOString(),windowMs:600000}
+    window.fixture.unrelated()
+    $('m11-refresh').click()
+    await wait(()=>!$('concurrent-supervisor-notice').hidden,'新并发提示未出现')
+    check(nav('inbox-count').textContent==='2' && $('topbar-approval-count').textContent==='2','自动推进工单未从待办排除或计数不同步')
+    check(!$('topbar-jump-supervisor').hidden,'未绑定最近外部会话未显示跳转图标')
+    window.fixture.jumped=null
+    $('topbar-jump-supervisor').click()
+    check(window.fixture.jumped?.expectedBindingRevision===0 && window.fixture.jumped?.expectedExternalThreadId==='ext-9' &&
+      window.fixture.jumped?.expectedControlRevision===4,'未绑定外部会话跳转参数错误')
+    openNav('inbox')
+    await wait(()=>shows('人工验收夹具',stage) && stage.querySelector('.inbox-attention'),'一级待办缺少验收项')
+    $('approvals').click()
+    await wait(()=>shows('人工验收夹具',inboxDrawer),'铃铛缺少验收项')
+    $('ao-inbox-drawer-close').click()
+    window.fixture.notice={at:new Date(Date.now()-700000).toISOString(),windowMs:600000}
+    window.fixture.unrelated()
+    $('m11-refresh').click()
+    await wait(()=>$('concurrent-supervisor-notice').hidden,'过期并发提示仍显示')
+    $('topbar-open-supervisor').click()
+    await wait(()=>$('topbar-open-supervisor-label').textContent==='✓ 已复制 6 行','无复制反馈')
+    check(window.fixture.copied.split('\n').length===6,'复制行数错误')
+    await delay(1550)
+    check($('topbar-open-supervisor-label').textContent==='复制主控启动指令','复制反馈未复原')
+    window.board.copyText=async()=>{throw Error('拒绝访问')}
+    $('topbar-open-supervisor').click()
+    await wait(()=>$('dialog').open && $('fields').querySelector('textarea[readonly]')?.value===window.fixture.copied,'降级失败')
+    $('dialog').close()
+    openNav('settings')
+    await wait(()=>$('dialog').open && !$('settings-tabs').hidden && shows('严格主控绑定',$('fields')),'设置窗未挂载')
+    function contrast(node) {
+      const rgba = color => color.match(/[\d.]+/g).map(Number)
+      const luminance = rgb => rgb.slice(0,3).reduce((sum,n,i) => {
+        const v = n/255
+        return sum + [0.2126,0.7152,0.0722][i]*(v<=0.04045 ? v/12.92 : ((v+0.055)/1.055)**2.4)
+      },0)
+      const foreground = luminance(rgba(getComputedStyle(node).color))
+      let background = [0,0,0], remaining=1
+      for (let el=node; el && remaining>0; el=el.parentElement) {
+        const color=rgba(getComputedStyle(el).backgroundColor), alpha=color[3] ?? 1
+        background=background.map((v,i)=>v+remaining*color[i]*alpha)
+        remaining*=1-alpha
+      }
+      const back=luminance(background)
+      return (Math.max(foreground,back)+0.05)/(Math.min(foreground,back)+0.05)
+    }
+    for (const theme of ['light','dark']) {
+      if (document.documentElement.dataset.theme!==theme) $('theme-toggle').click()
+      check(document.documentElement.dataset.theme===theme,'主题切换失败')
+      // Measure the final palette while the application's theme transition guard is active.
+      void document.documentElement.offsetWidth
+      for (const node of [$('settings-project'),nav('profiles'),$('topbar-open-supervisor'),$('fields').querySelector('label'),$('dialog-actions').querySelector('.primary'),nav('inbox-count')])
+        check(contrast(node)>=4.5,theme+' 对比度不足 '+node.id+' '+contrast(node))
+      for (const node of [document.documentElement,$('baton-project-topbar'),$('workbench'),$('dialog'),$('fields')])
+        check(node.scrollWidth<=node.clientWidth+1,theme+' 横向溢出 '+node.id+' '+node.scrollWidth+'/'+node.clientWidth)
+    }
+    openNav('profiles')
+    await wait(()=>$('fields').querySelector('.profiles-manager') && pick('编辑提示词',$('fields')),'角色未挂载')
+    let confirmCalls = 0
+    window.confirm = () => { confirmCalls++; return false }
+    pick('编辑提示词',$('fields')).click()
+    const roleArea = await wait(()=>$('fields').querySelector('textarea'),'角色编辑框未出现')
+    roleArea.value = '修改后的角色提示词'
+    roleArea.dispatchEvent(new Event('input',{bubbles:true}))
+    // 1. 保存失败保留脏标记：关闭仍弹出确认
+    window.fixture.failRoleSave = true
+    pick('保存提示词',$('fields')).click()
+    await wait(()=>shows('模拟角色保存失败',$('fields')),'角色保存失败提示未出现')
+    confirmCalls = 0
+    const failedCancel = new Event('cancel',{cancelable:true})
+    $('dialog').dispatchEvent(failedCancel)
+    check(failedCancel.defaultPrevented && confirmCalls===1,'角色保存失败后关闭未保留脏标记确认')
+    // 2. 保存成功后清除脏标记：直接切标签无误弹确认
+    window.fixture.failRoleSave = false
+    const retryArea = $('fields').querySelector('textarea')
+    retryArea.value = '已保存的角色提示词'
+    retryArea.dispatchEvent(new Event('input',{bubbles:true}))
+    pick('保存提示词',$('fields')).click()
+    await wait(()=>pick('编辑提示词',$('fields')) && shows('已保存的角色提示词',$('fields')),'角色保存后未返回列表')
+    confirmCalls = 0
+    $('settings-project').click()
+    await wait(()=>shows('严格主控绑定',$('fields')),'角色保存后未能直接切标签')
+    check(confirmCalls===0,'角色保存后切标签误弹未保存确认')
+    // 3. 取消编辑返回列表后清除脏标记：直接切标签无误弹确认
+    openNav('profiles')
+    await wait(()=>pick('编辑提示词',$('fields')),'未切回角色标签')
+    pick('编辑提示词',$('fields')).click()
+    const cancelArea = await wait(()=>$('fields').querySelector('textarea'),'角色二次编辑框未出现')
+    cancelArea.value = '取消前的临时修改'
+    cancelArea.dispatchEvent(new Event('input',{bubbles:true}))
+    pick('取消',$('fields')).click()
+    await wait(()=>pick('编辑提示词',$('fields')),'取消编辑后未返回列表')
+    confirmCalls = 0
+    openNav('plugins')
+    await wait(()=>shows('重新检测插件',$('fields')),'插件未挂载')
+    check(confirmCalls===0,'角色取消编辑后切标签误弹未保存确认')
+    $('settings-project').click()
+    check(shows('严格主控绑定',$('fields')),'未返回项目与安全')
+    $('dialog').dispatchEvent(new MouseEvent('click'))
+    check(!$('dialog').open,'遮罩未关闭')
+    openNav('settings')
+    await wait(()=>$('dialog').open,'设置未重开')
+    const strict=$('fields').querySelector('details input[type=checkbox]')
+    strict.closest('details').open=true
+    strict.click()
+    window.confirm=()=>false
+    const cancel=new Event('cancel',{cancelable:true})
+    $('dialog').dispatchEvent(cancel)
+    check(cancel.defaultPrevented,'未保存时 Esc 缺少确认')
+    $('dialog-actions').querySelector('.primary').click()
+    await wait(()=>window.fixture.strict===true && !$('dialog').open,'绑定策略未保存或未核实 '+$('form-error').textContent)
     report.textContent='通过'
   } catch (error) {
     report.textContent=[error.message,$('problem').textContent,$('connection').textContent].filter(Boolean).join(' | ')
@@ -464,7 +715,7 @@ async function exercise() {
 }
 
 const browser = process.env.AO_TEST_BROWSER
-test('Chromium mounts M11 under production CSP and exercises narrow reads, switching and idle mode', {
+for (const size of ['1024,640','1340,850']) test('Chromium mounts M11 under production CSP and exercises narrow reads, switching and idle mode '+size, {
   skip:!browser,timeout:60000,
 }, async t => {
   const assets = new Map()
@@ -477,7 +728,7 @@ test('Chromium mounts M11 under production CSP and exercises narrow reads, switc
   const index = await readFile(new URL('index.html',desktop),'utf8')
   assets.set('/index.html',index.replace('<script defer src="renderer.js"></script>',
     '<script defer src="fixture.js"></script><script defer src="renderer.js"></script>'))
-  assets.set('/fixture.js','('+fixture.toString()+')();document.addEventListener("DOMContentLoaded",('+exercise.toString()+'));')
+  assets.set('/fixture.js','('+fixture.toString()+')();document.addEventListener("DOMContentLoaded",('+exercise.toString()+').bind(null,'+JSON.stringify(compactEvidence())+'));')
   const server = createServer((req,res)=>{
     const data=assets.get(req.url)
     if (!data) {res.writeHead(404).end();return}
@@ -490,7 +741,7 @@ test('Chromium mounts M11 under production CSP and exercises narrow reads, switc
   const profile = await mkdtemp(join(tmpdir(),'ao-m11-browser-'))
   const args = process.env.AO_TEST_BROWSER_NO_SANDBOX === '1' ? ['--no-sandbox'] : []
   const proc = spawn(browser,[...args,'--headless','--disable-gpu','--disable-extensions','--disable-background-networking',
-    '--no-first-run','--user-data-dir='+profile,'--window-size=1340,850','--virtual-time-budget=45000','--dump-dom',
+    '--no-first-run','--user-data-dir='+profile,'--window-size='+size,'--virtual-time-budget=45000','--dump-dom',
     'http://127.0.0.1:'+server.address().port+'/index.html'],{windowsHide:true})
   t.after(async()=>{
     if (proc.exitCode===null && proc.signalCode===null) proc.kill()
@@ -502,4 +753,24 @@ test('Chromium mounts M11 under production CSP and exercises narrow reads, switc
   const [exitCode]=await once(proc,'close')
   assert.equal(exitCode,0,diagnostics)
   assert.equal(/<output id="m11-result">(.*?)<\/output>/.exec(html)?.[1],'通过',diagnostics)
+})
+test('启动指令严格六行、清除路径控制字符并拒绝冲突或非法跳转',async () => {
+  const {supervisorGuide,supervisorLink} = await import('./m11-workspace.js')
+  const rawPath = "C:\r\n/$Budget/Bob's `n’repo\0"
+  const lines = supervisorGuide({path:rawPath,appDir:'D:\t/ao\u2028'}).split('\n')
+  assert.equal(lines.length,6)
+  assert.equal(lines[1],"项目根目录：C:/$Budget/Bob's `n’repo")
+  assert.equal(lines[2],'BatonOps 程序目录（含 ao.cmd）：D:/ao')
+  assert.ok(lines[3].includes(".\\ao.cmd status --brief --project 'C:/$Budget/Bob''s `n’’repo'"))
+  for (const nativeLink of ['file:///a','http://a','javascript:1','codex://a\nb','codex://a?b','dsh://a#b'])
+    assert.equal(supervisorLink({project:{supervisor:{threadId:'a',harness:'codex',nativeLink}}}),null)
+  const bound = {supervisor:{threadId:'abc',harness:'codex',nativeLink:'codex://threads/abc'}}
+  assert.equal(supervisorLink({project:bound}),'codex://threads/abc')
+  assert.equal(supervisorLink({project:{supervisor:{threadId:'abc',harness:'opencodex',nativeLink:'codex://threads/abc'}}}),'codex://threads/abc')
+  assert.equal(supervisorLink({project:{supervisor:{threadId:'abc',harness:'dsh',nativeLink:'codex://threads/abc'}}}),null)
+  assert.equal(supervisorLink({project:{supervisor:'legacy-abc'}}),null)
+  assert.equal(supervisorLink({project:{supervisor:null},supervisor:{lastExternalSupervisor:{harness:'codex',threadId:'ext-1',link:'codex://threads/ext-1'}}}),'codex://threads/ext-1')
+  assert.equal(supervisorLink({project:{supervisor:null},supervisor:{lastExternalSupervisor:{harness:'dsh',threadId:'a',link:'dsh://a'}}}),null)
+  assert.equal(supervisorLink({project:{...bound,supervisorConflict:true}}),null)
+  assert.equal(supervisorLink({project:{...bound,supervisorMigrationConflict:'迁移冲突'}}),null)
 })

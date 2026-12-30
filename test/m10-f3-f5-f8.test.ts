@@ -28,7 +28,12 @@ async function fixture(t: TestContext, run: Adapter['run'], readCompletedNativeT
     })
   }
   const core = new Core(root, registry)
-  t.after(() => core.store.db.close())
+  t.after(async () => {
+    const idle = new Promise<void>(resolve => { core.onIdleClose = resolve })
+    await core.request('shutdown', {mode: 'stop'})
+    await idle
+    core.store.db.close()
+  }, {timeout: 10000})
   return {core, root, registry, baseline}
 }
 
@@ -69,7 +74,7 @@ test('M10-F5：角色首次执行在检出前失败，重派保留只读快照�
   })
   await core.request('module.save', {id: 'docs', enabled: false})
   await core.request('module.save', {id: 'review', enabled: true, profileId: 'codex'})
-  await core.request('policy.save', {deliveryMode: 'strict', autoQualityReview: false})
+  await core.request('policy.save', {deliveryMode: 'strict', autoQualityReview: false, manualAcceptance: true})
   const parent = await create(core)
   await core.request('task.dispatch', {id: parent.id})
   const parentRun = await finished(core, parent.id, 'succeeded')

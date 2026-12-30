@@ -1,3 +1,5 @@
+import type { MilestoneChange, PlanOwnership } from './milestone-ownership.ts'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
@@ -5,7 +7,8 @@ import type { Profile } from './contracts.ts'
 import { prepareState } from './git.ts'
 import { openStoreDatabase } from './repository-verification.ts'
 import { redactSupervisorCredential } from './supervisor-credential.ts'
-import { buildEventPage, eventPageLimit, redactUrlUserinfo, ROUTINE_TIMELINE_TICKS,
+import { buildEventPage, decodeStoredText, eventIdentityFields, eventIdentityRedacted, eventPageLimit,
+  redactForStorage, redactText, ROUTINE_TIMELINE_TICKS, secretKey, STORED_REDACTED,
   type EventPageOptions, type SnapshotEvent } from './snapshot-summary.ts'
 import type { PolicySnapshot } from './delivery-policy.ts'
 
@@ -24,21 +27,31 @@ export function nonempty(value: unknown, name: string) {
   return value.trim()
 }
 export function redact(text: string) {
-  return redactSupervisorCredential(text).replace(/\b(?:sk-[a-z0-9_-]{12,}|Bearer\s+[a-z0-9_.~+/-]{10,})/gi, '[已隐藏]')
-    .replace(/((?:API[_-]?KEY|ACCESS[_-]?TOKEN|PASSWORD)\s*[:=]\s*)[^\s,;}]+/gi, '$1[已隐藏]')
+  return redactText(text)
 }
-function clipEventText(value:string, limit:number) {
-  const text=redact(value)
-  // A storage cap can cut off the @host needed to recognize URL credentials on read.
-  return text.length<=limit ? text : redactUrlUserinfo(text).slice(0,limit)
+export function clipEventText(value:string, limit:number) {
+  const text=redactForStorage(value)
+  if(text.length<=limit) return text
+  const markerStart=text.lastIndexOf(STORED_REDACTED,limit-1)
+  return text.slice(0,markerStart>=0 && markerStart+STORED_REDACTED.length>limit ? markerStart : limit)
 }
-function safeData(data: any): any {
-  if (Array.isArray(data)) return data.map(safeData)
+function safeData(data: any, transform: (text: string) => string, hidden: string, transformKey=transform): any {
+  if (Array.isArray(data)) return data.map(value=>safeData(value,transform,hidden,transformKey))
   if (data && typeof data === 'object') {
-    return Object.fromEntries(Object.entries(data).map(([k,v]) => [redactSupervisorCredential(k),
-      /^(authorization|api[_-]?key|password|secret|access[_-]?token|refresh[_-]?token)$/i.test(k) ? '[已隐藏]' : safeData(v)]))
+    return Object.fromEntries(Object.entries(data).map(([key,value]) => [transformKey(key),
+      secretKey(key) ? hidden : safeData(value,transform,hidden,transformKey)]))
   }
-  return typeof data === 'string' ? clipEventText(data, 18000) : data
+  return typeof data === 'string' ? transform(data) : data
+}
+export function decodeStoredData(data: any): any {
+  return safeData(data,decodeStoredText,'[已隐藏]')
+}
+function readEvent(row: Record<string,unknown>):SnapshotEvent {
+  const stored=JSON.parse(String(row.data)), data=decodeStoredData(stored)
+  const event={...row,seq:Number(row.seq),message:decodeStoredText(String(row.message)),data}
+  if (eventIdentityFields.some(key=>typeof stored?.[key]==='string' && stored[key]!==data[key]))
+    Object.defineProperty(event,eventIdentityRedacted,{value:true})
+  return event
 }
 const desktopDSH: Profile = {id:'dsh', name:'DSH 桌面账号', adapter:'dsh', provider:'deepseek-account', model:'deepseek-flash', effort:'max', permissionMode:'workspace-write'}
 export interface HandoffExecutionRecord {
@@ -162,6 +175,12 @@ export class Store {
     })
     this.db.exec('CREATE TRIGGER IF NOT EXISTS taskRevision AFTER UPDATE ON tasks WHEN NEW.revision=OLD.revision BEGIN UPDATE tasks SET revision=OLD.revision+1 WHERE id=NEW.id; END')
   }
+  // The publisher writes the acceptance origin in its final authorization
+  // transaction. Serialize the last policy check with competing gate writes.
+  private readonly originGuard=new AsyncLocalStorage<{taskId:string,check:()=>boolean}>()
+  guardPublishOrigin<T>(taskId:string,check:()=>boolean,work:()=>T):T {
+    return this.originGuard.run({taskId,check},work)
+  }
   transaction<T>(fn:()=>T):T {
     if(this.db.isTransaction) {
       const callbacks=this.commitCallbacks.length
@@ -174,7 +193,24 @@ export class Store {
     }
     this.db.exec('BEGIN IMMEDIATE')
     let result:T
-    try { result=fn(); this.db.exec('COMMIT') }
+    try {
+      const guard=this.originGuard.getStore()
+      const origin=guard && this.db.prepare(`SELECT p.operationId FROM publish_operations p
+        JOIN publish_acceptance_origins a USING(operationId)
+        WHERE p.taskId=? AND p.stage='prepared'`)
+      const before=guard && origin?.get(guard.taskId)
+      result=fn()
+      if(guard && !before && origin?.get(guard.taskId) && !guard.check()){
+        // Only snapshotAcceptance inserts an origin. Its boolean refusal lets
+        // the Git adapter report authorization_stale before attempting CAS.
+        // Never translate a transaction error or an unknown Git outcome.
+        if(result!==true)throw Error('发布授权事务返回值异常')
+        this.db.exec('ROLLBACK')
+        this.commitCallbacks=[]
+        return false as T
+      }
+      this.db.exec('COMMIT')
+    }
     catch (err) { this.commitCallbacks=[];this.db.exec('ROLLBACK');throw err }
     const callbacks=this.commitCallbacks
     this.commitCallbacks=[]
@@ -204,6 +240,12 @@ export class Store {
   set(key:string, value:any) {
     this.db.prepare('INSERT INTO config VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,redactSupervisorCredential(JSON.stringify(value)))
   }
+  milestoneState(): {ownership?: PlanOwnership; pending?: {queueId?: string; revision: number; changes: MilestoneChange[]}} {
+    return this.get('milestones.v1', {})
+  }
+  saveMilestones(ownership: PlanOwnership, changes: MilestoneChange[] = []) {
+    this.set('milestones.v1',{ownership, pending:changes.length ? {queueId:randomUUID(), revision:ownership.revision, changes} : undefined})
+  }
   profiles():Profile[] { return this.get('profiles',defaults) }
   task(taskId:string):any {
     const row=this.db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId)
@@ -230,6 +272,7 @@ export class Store {
       FROM runs r ${taskId===undefined?'':'WHERE r.taskId=?'} ORDER BY r.rowid DESC`)
     const rows=taskId===undefined?statement.all():statement.all(taskId)
     return rows.map(row=>({...row,profile:JSON.parse(String(row.profile)),
+      reportedModel:typeof row.reportedModel==='string'?decodeStoredText(row.reportedModel):row.reportedModel,
       deliveryPolicy:readDeliveryPolicy(row.deliveryPolicy),
       nativeTeamTasks:(team.get(String(row.id))??[]).filter(x=>!x.deleted),
       pendingRequests:['running','waiting_user'].includes(String(row.status))?(req.get(String(row.id))??[]):[]}))
@@ -311,8 +354,8 @@ export class Store {
             if(Array.isArray(value)) parsed=value
           } catch { /* 旧记录没有可解析证据时按空要点处理。 */ }
           const points=parsed.filter(item=>typeof item==='string'&&item.trim())
-            .map(item=>String(item).trim().slice(0,HANDOFF_EVIDENCE_POINT_LIMIT)).slice(0,3)
-          const summary=points.join('；').slice(0,HANDOFF_EVIDENCE_SUMMARY_LIMIT)||String(row.result??'').trim().slice(0,HANDOFF_EVIDENCE_SUMMARY_LIMIT)
+            .map(item=>decodeStoredText(String(item)).trim().slice(0,HANDOFF_EVIDENCE_POINT_LIMIT)).slice(0,3)
+          const summary=points.join('；').slice(0,HANDOFF_EVIDENCE_SUMMARY_LIMIT)||decodeStoredText(String(row.result??'')).trim().slice(0,HANDOFF_EVIDENCE_SUMMARY_LIMIT)
           const eventSeq=Number(row.finishedEventSeq)
           roleIssues.push({roleId,decision,runId:String(row.runId??'').trim(),
             childTaskId:String(row.childTaskId??'').trim(),
@@ -334,7 +377,7 @@ export class Store {
       let data:any={}
       try { data=JSON.parse(String(row.data??'{}')) } catch { continue }
       if(data?.passed!==false&&data?.passed!==0) continue
-      failures.push({kind:'review',summary:String(row.message??'').trim().slice(0,HANDOFF_EVIDENCE_SUMMARY_LIMIT),
+      failures.push({kind:'review',summary:decodeStoredText(String(row.message??'')).trim().slice(0,HANDOFF_EVIDENCE_SUMMARY_LIMIT),
         eventSeq:Number(row.seq),at:String(row.at??''),roleId:''})
       break
     }
@@ -354,12 +397,13 @@ export class Store {
     this.db.prepare('UPDATE runs SET status=?,updatedAt=? WHERE id=?').run(status,now(),runId)
   }
   event(type:string,message:string,taskId?:string|null,runId?:string|null,data:any={}) {
-    const at=now(), safe=safeData(data??{}), text=clipEventText(String(message), 20000)
+    const at=now(), safe=safeData(data??{},value=>clipEventText(value,18000),STORED_REDACTED,redactForStorage)
+    const text=clipEventText(String(message),20000), payload=JSON.stringify(safe)
     const info=this.db.prepare('INSERT INTO events(at,taskId,runId,type,message,data) VALUES(?,?,?,?,?,?)')
-      .run(at,taskId??null,runId??null,type,text,JSON.stringify(safe))
+      .run(at,taskId??null,runId??null,type,text,payload)
     const seq=Number(info.lastInsertRowid)
     if(this.eventListeners.size) {
-      const record={seq,at,taskId:taskId??null,runId:runId??null,type,message:text,data:safe}
+      const record=readEvent({seq,at,taskId:taskId??null,runId:runId??null,type,message:text,data:payload})
       for(const listener of this.eventListeners) {
         try { listener(record) } catch { /* an observer must not break event persistence */ }
       }
@@ -375,7 +419,7 @@ export class Store {
   events(after=0,taskId?:string,limit=300):any[] {
     const rows=this.db.prepare('SELECT * FROM events WHERE seq>? AND (? IS NULL OR taskId=?) ORDER BY seq LIMIT ?')
       .all(after,taskId??null,taskId??null,limit)
-    return rows.map(row=>({...row,data:JSON.parse(String(row.data))}))
+    return rows.map(readEvent)
   }
   eventBounds() {
     const row=this.db.prepare(`SELECT
@@ -385,14 +429,14 @@ export class Store {
   }
   eventTail(highWaterSeq:number,limit:number):any[] {
     return this.db.prepare('SELECT * FROM events WHERE seq<=? ORDER BY seq DESC LIMIT ?').all(highWaterSeq,limit)
-      .reverse().map(row=>({...row,data:JSON.parse(String(row.data))}))
+      .reverse().map(readEvent)
   }
   eventsInRange(afterSeq:number,highWaterSeq:number,limit?:number):any[] {
     if(limit!==undefined&&(!Number.isSafeInteger(limit)||limit<0)) throw RangeError('事件窗口上限须为非负整数')
     const sql='SELECT * FROM events WHERE seq>? AND seq<=? ORDER BY seq'
     const rows=limit===undefined?this.db.prepare(sql).all(afterSeq,highWaterSeq)
       :this.db.prepare(sql+' LIMIT ?').all(afterSeq,highWaterSeq,Math.min(limit,500))
-    return rows.map(row=>({...row,data:JSON.parse(String(row.data))}))
+    return rows.map(readEvent)
   }
   eventPage(options:EventPageOptions,maxBytes?:number) {
     const {taskId,runId,beforeSeq,afterSeq,limit}=options
@@ -426,18 +470,25 @@ export class Store {
       const payload=this.db.prepare('SELECT * FROM events WHERE seq=?')
       function* candidates():IterableIterator<SnapshotEvent> {
         for(const {seq} of seqs) {
-          const row=payload.get(seq)!
-          yield {...row,seq:Number(seq),data:JSON.parse(String(row.data))}
+          yield readEvent(payload.get(seq)!)
         }
       }
       return buildEventPage(candidates(),options,counts,maxBytes)
     })
   }
+  currentAcceptances():any[] {
+    return this.db.prepare(`SELECT e.* FROM events e JOIN tasks t ON t.id=e.taskId
+      JOIN runs r ON r.id=e.runId AND r.taskId=t.id
+      WHERE e.type='task.accepted' AND t.status='done' AND r.status='succeeded'
+      AND r.rowid=(SELECT max(rowid) FROM runs WHERE taskId=t.id)
+      AND (json_type(e.data,'$.historicalOnly') IS NULL OR json_type(e.data,'$.historicalOnly')='false')
+      ORDER BY e.seq`).all().map(readEvent)
+  }
   recent():any[] {
     return this.db.prepare(`WITH recent AS (SELECT seq FROM events ORDER BY seq DESC LIMIT 180),
       inbox AS (SELECT seq FROM events WHERE ${interactionEvent} ORDER BY seq DESC LIMIT 180)
       SELECT * FROM events WHERE seq IN (SELECT seq FROM recent UNION SELECT seq FROM inbox) ORDER BY seq`).all()
-      .map(row=>({...row,data:JSON.parse(String(row.data))}))
+      .map(readEvent)
   }
   recover(onRunLost?:(taskId:string,runId:string)=>void) {
     this.transaction(()=>{

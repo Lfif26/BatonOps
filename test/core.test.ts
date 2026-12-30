@@ -39,6 +39,14 @@ async function wait(core:Core,taskId:string,status:string,timeoutMs=15000){
 }
 const create=(core:Core,title:string,extra:any={})=>core.request('task.create',{title,prompt:title,acceptance:'review',profileId:'dsh',...extra})
 
+async function closeCore(core:Core){
+  if(!core.store.db.isOpen)return
+  const idle=new Promise<void>(resolve=>{core.onIdleClose=resolve})
+  await core.request('shutdown',{mode:'stop'})
+  await idle
+  core.store.db.close()
+}
+
 test('同一执行配置到期释放名额，排队工单在自己的工作树接续执行',{timeout:90000},async t=>{
   let entered=()=>{},running=0,peak=0
   const firstStarted=new Promise<void>(resolve=>{entered=resolve})
@@ -55,7 +63,8 @@ test('同一执行配置到期释放名额，排队工单在自己的工作树�
       return {text:'已接续'}
     } finally {running--}
   })
-  t.after(()=>core.store.db.close())
+  t.after(()=>closeCore(core),{timeout:10000})
+  await core.request('policy.save',{manualAcceptance:true})
   await core.request('project.settings',{concurrency:2})
   // 配置时限包含检出工作树及核对其仓库身份，给适配器留出启动时间。
   await core.request('profile.save',{id:'dsh',timeoutMs:15000,maxConcurrency:1})
@@ -64,6 +73,7 @@ test('同一执行配置到期释放名额，排队工单在自己的工作树�
   await core.request('task.dispatch',{id:next.id})
   assert.equal(core.store.task(next.id).status,'queued')
   await wait(core,next.id,'review',45000)
+  await t.waitFor(()=>assert.equal(core.live.size,0),{timeout:10000})
   const expired=core.store.latest(first.id),success=core.store.latest(next.id)
   assert.equal(expired.status,'failed')
   assert.match(expired.error,/执行配置时限/)
@@ -194,7 +204,7 @@ test('新增 Harness 经同一工单入口派发、读取会话，关闭后仍�
   assert.deepEqual((await core.request('run.history',{id:run.id})).actions.map((a:any)=>a.id),['copy'])
   await assert.rejects(core.request('run.historyAction',{id:run.id,action:'record'}))
 })
-test('独立工作树、依赖、重复派发、原生任务版本、差异验收与重启',async()=>{
+test('独立工作树、依赖、重复派发、原生任务版本、差异验收与重启',async t=>{
   let calls=0
   const {core,root}=await setup(async ctx=>{
     calls++
@@ -204,6 +214,8 @@ test('独立工作树、依赖、重复派发、原生任务版本、差异验�
     ctx.emit({type:'usage',message:'账本',data:{amount:0.12,currency:'CNY',source:'fixture'}})
     return {text:'已完成 '+file,sessionId:'session-fixture-'+calls}
   })
+  t.after(()=>closeCore(core),{timeout:10000})
+  await core.request('policy.save',{manualAcceptance:true})
   const first=await create(core,'first',{requestId:'stable-create'})
   await core.request('module.save',{id:'docs',enabled:false,expectedRevision:1})
   await core.request('profile.save',{id:'dsh-team',name:'DSH 共享任务',adapter:'dsh',agentTeams:true})
@@ -217,6 +229,7 @@ test('独立工作树、依赖、重复派发、原生任务版本、差异验�
   await core.request('task.dispatch',{id:next.id})
   await Promise.all([core.request('task.dispatch',{id:first.id}),core.request('task.dispatch',{id:first.id})])
   await wait(core,first.id,'review')
+  await t.waitFor(()=>assert.equal(core.live.size,0),{timeout:10000})
   assert.equal(calls,1);assert.equal(core.store.task(next.id).status,'waiting')
   const run=core.store.latest(first.id)
   const snapshot=core.snapshot()
@@ -225,24 +238,25 @@ test('独立工作树、依赖、重复派发、原生任务版本、差异验�
   const inspected=await core.request('task.review',{id:first.id})
   assert.match(inspected.diff,/feature-1.txt/)
   writeFileSync(path.join(run.cwd,'feature-1.txt'),'reviewed')
-  await assert.rejects(core.request('task.accept',{id:first.id,revision:inspected.revision,summary:'ok'}),/重新查看/)
+  await assert.rejects(core.request('task.accept',{id:first.id,revision:inspected.revision,approval:inspected.approval,summary:'ok'}),/重新查看/)
   const newer=await core.request('task.review',{id:first.id})
   writeFileSync(path.join(root,'unrelated-local-note.txt'),'user note')
-  const final=await core.request('task.accept',{id:first.id,revision:newer.revision,summary:'verified'})
+  const final=await core.request('task.accept',{id:first.id,revision:newer.revision,approval:newer.approval,summary:'verified'})
   assert.equal(readFileSync(path.join(root,'unrelated-local-note.txt'),'utf8'),'user note')
   assert.ok(final.commit);assert.equal(readFileSync(path.join(root,'feature-1.txt'),'utf8'),'reviewed')
   await wait(core,next.id,'review')
+  await t.waitFor(()=>assert.equal(core.live.size,0),{timeout:10000})
   assert.equal(calls,2)
   const drained=await core.request('shutdown',{mode:'drain'})
   assert.deepEqual(drained.pendingReviews,[next.id])
   assert.deepEqual(core.snapshot().project.pendingDrain,[])
   await core.request('shutdown.cancel')
-  core.store.db.close()
+  await closeCore(core)
   const restored=new Core(root)
+  t.after(()=>closeCore(restored),{timeout:10000})
   assert.equal(restored.store.task(first.id).status,'done')
   assert.equal(restored.store.task(next.id).status,'review')
   assert.equal(restored.store.runs().length,2)
-  restored.store.db.close()
 })
 test('权限上限、审批答复、取消与丢失终态均不会误报成功',async()=>{
   let active=false

@@ -6,14 +6,14 @@ const fields = new Map(Object.entries({
   'profiles.state':'','presets.state':'','role.save':'id title prompt preset profileId expectedRevision',
   'presets.save':'sourceProfileId id name expectedRevision','profile.adoptGlobal':'presetId expectedRevision id name',
   'routing.save':'rules prompt defaultProfileId expectedRevision','routing.recommend':'title prompt roleId',
-  'profile.save':'id name adapter model effort permissionMode approvalsReviewer timeoutMs maxConcurrency roleId workdir isolation expectedRevision',
+  'profile.save':'id name adapter model effort permissionMode approvalsReviewer acpMode timeoutMs maxConcurrency roleId workdir isolation expectedRevision',
   'task.details':'id','task.update':'id expectedRevision title prompt acceptance priority parentId profileId dependencies workflow',
   'task.verify':'id revision summary passed expectedRunId expectedRevision','quota.claim':'id',
   'advisor.state':'id','advisor.create':'question files target requestId','advisor.answer':'id text expectedRevision requestId',
   'worktree.inventory':'',
   'quality.preflight':'id',
   'watchdog.state':'taskId runId limit includeTerminal',
-  'policy.save':'expectedRevision autoDispatch autoRetry autoMerge autoQualityReview monitorQuota quotaIntervalMs lowQuotaPercent drainTimeoutMs maxRepairRounds harnessLimits isolation',
+  'policy.save':'expectedRevision manualAcceptance strictSupervisorBinding autoDispatch autoRetry autoMerge autoQualityReview monitorQuota quotaIntervalMs lowQuotaPercent drainTimeoutMs maxRepairRounds harnessLimits isolation',
   'task.pause':'id expectedRevision expectedRunId','supervisor.state':'reason checkpoint','supervisor.open':'historyId targetKey',
   'supervisor.start':'profileId prompt reason requestId expectedSessionId expectedTaskId expectedRunId expectedBindingRevision expectedControlRevision',
   'supervisor.stop':'requestId expectedSessionId expectedTaskId expectedRunId expectedBindingRevision expectedControlRevision',
@@ -110,6 +110,19 @@ function checkedFields(params,fields,required = []) {
 }
 
 export function projectCommand(method,params) {
+  if(method === 'worktree.cleanup.plan')
+    return checkedFields(params,{offset:nonNegative,limit:integer(1,200)})
+  if(method === 'worktree.cleanup.execute') {
+    const seen = new Set()
+    const receipts = list => Array.isArray(list) && list.length >= 1 && list.length <= 200 && safeList(list, item => {
+      const {id} = checkedFields(item,{id:v=>typeof v==='string' && /^wt-[0-9a-f]{64}$/.test(v),
+        fingerprint:v=>typeof v==='string' && /^[0-9a-f]{64}$/.test(v)},['id','fingerprint'])
+      if(seen.has(id)) return false
+      seen.add(id)
+      return true
+    })
+    return checkedFields(params,{confirmations:receipts,dryRun:v=>typeof v==='boolean'},['confirmations'])
+  }
   if(isViewRead(method)) return checkedFields(params,viewReads.get(method),required.get(method))
   if(!fields.has(method)) return undefined
   const result={}
@@ -117,6 +130,9 @@ export function projectCommand(method,params) {
     if(!Object.hasOwn(params,name)) continue
     const value=params[name]
     if(name==='enabled' && typeof value!=='boolean') throw Error('模块开关无效')
+    if(name==='acpMode' && !['auto','ask',''].includes(value)) throw Error('不支持的 ACP 审批模式（acpMode）')
+    if(method==='policy.save' && ['manualAcceptance','strictSupervisorBinding'].includes(name) && typeof value!=='boolean')
+      throw Error(name+' 必须为布尔值')
     if(name==='limit' && !Number.isSafeInteger(value)) throw Error('Watchdog 条目上限须为整数')
     if(name==='includeTerminal' && typeof value!=='boolean') throw Error('Watchdog 终态过滤值无效')
     if(['expectedBindingRevision','expectedControlRevision'].includes(name)) checkedRevision(name,value)

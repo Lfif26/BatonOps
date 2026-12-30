@@ -40,7 +40,7 @@ test.after(() => {
 test('随附清单决定发现、默认开关和执行配置字段', () => {
   const registry = new Registry()
 
-  assert.deepEqual(registry.defaults(), { codex: true, dsh: true, opencodex: false })
+  assert.deepEqual(registry.defaults(), { acp: true, codex: true, dsh: true, opencodex: false })
   assert.equal(registry.has('codex'), true)
   assert.equal(registry.has('dsh-native'), false)
   assert.deepEqual(registry.profileFields('dsh'), { agentTeams: 'boolean' })

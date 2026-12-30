@@ -33,8 +33,16 @@ class FakeElement {
     this.children = []
   }
 
+  setAttribute(name,value){this[name]=value}
+  focus(){this.ownerDocument.activeElement=this}
+  contains(node){return this===node || this.children.some(child=>child?.contains?.(node))}
+  replaceChildren(...nodes){
+    if(this.contains(this.ownerDocument.activeElement))this.ownerDocument.activeElement=null
+    this.children=[];this.append(...nodes)
+  }
+  replaceWith(node){const i=this.parent.children.indexOf(this);this.parent.children[i]=node;node.parent=this.parent}
   append(...nodes) {
-    for (const node of nodes) if (node != null) this.children.push(node)
+    for (const node of nodes) if (node != null) {this.children.push(node);if(typeof node==="object")node.parent=this}
   }
 
   querySelectorAll(tag) {
@@ -53,7 +61,10 @@ class FakeElement {
 }
 
 function documentFixture() {
-  return {createElement(tag) { return new FakeElement(tag) }}
+  const doc={activeElement:null,createElement(tag){
+    return Object.assign(new FakeElement(tag),{ownerDocument:doc})
+  }}
+  return doc
 }
 
 function entry(overrides) {
@@ -199,4 +210,120 @@ test('模块只提供只读视图，不暴露删除、prune 或写操作', () =>
   for (const name of ['remove', 'prune', 'delete', 'deleteEntry', 'cleanup', 'write', 'repair']) {
     assert.equal(typeof board[name], 'undefined', name)
   }
+})
+
+test('复核分页、保留项、精确确认、重验回显和旧回执隔离',async()=>{
+  const doc=documentFixture(),calls=[]
+  let live=true,resolveLate,late=false
+  const id='wt-'+'a'.repeat(64),fingerprint='b'.repeat(64), row={id,fingerprint,path:'only-candidate',taskId:'T-42',delivery:'merged'}
+  const host=board.openWorktrees({doc,cleanupCurrent:()=>live,call:async(m,p)=>{
+    calls.push([m,JSON.parse(JSON.stringify(p))])
+    if(m==='worktree.inventory')return inventory
+    if(m==='worktree.cleanup.execute')return [{id,status:'skipped',reasons:['ownership-changed']}]
+    if(late)return new Promise(resolve=>{resolveLate=resolve})
+    return {ok:true,candidates:p.offset?[]:[row],protected:[{id:'keep',path:'protected-item',reasons:['dirty']}],page:{nextOffset:p.offset?null:25}}
+  }},inventory)
+  const button=name=>host.querySelectorAll('button').find(b=>b.textContent===name)
+  await button('检查可复核清理').onclick()
+  assert.match(host.textContent,/protected-item.*dirty/)
+  assert.equal(host.querySelectorAll('input').length,1)
+  assert.equal(button('清理选中工作树').disabled,true)
+  await button('下一页').onclick()
+  assert.equal(calls.at(-1)[1].offset,25)
+  await button('上一页').onclick();button('全选本页候选').onclick()
+  await button('试运行').onclick();assert.deepEqual(calls.at(-1)[1],{confirmations:[{id,fingerprint}],dryRun:true})
+  button('清理选中工作树').onclick()
+  assert.equal(doc.activeElement,button('返回复核'))
+  button('返回复核').onclick()
+  assert.equal(doc.activeElement,button('清理选中工作树'))
+  doc.activeElement.onclick()
+  assert.equal(calls.filter(([m,p])=>m.endsWith('execute')&&!p.dryRun).length,0)
+  await button('确认清理以上工作树').onclick()
+  assert.deepEqual(calls.slice(-3).map(([m])=>m),['worktree.cleanup.execute','worktree.inventory','worktree.cleanup.plan'])
+  assert.deepEqual(calls.at(-3)[1],{confirmations:[{id,fingerprint}],dryRun:false})
+  assert.match(host.textContent,/已跳过.*ownership-changed/)
+  late=true
+  const loading=button('检查可复核清理').onclick()
+  live=false;resolveLate({ok:false,error:'late result'});await loading
+  assert.doesNotMatch(host.textContent,/late result/)
+})
+
+test('执行过程中不可重复发送，关闭或切项目后不给旧回执刷新清单',async()=>{
+  const doc=documentFixture(),calls=[]
+  let active=true,finish
+  const id='wt-'+'c'.repeat(64),fingerprint='d'.repeat(64)
+  const host=board.openWorktrees({doc,cleanupCurrent:()=>active,call:async(m,p)=>{
+    calls.push([m,p])
+    if(m.endsWith('execute'))return new Promise(resolve=>{finish=resolve})
+    return {ok:true,protected:[],candidates:[{id,fingerprint,path:'fixture',taskId:'T',delivery:'archived'}]}
+  }},inventory)
+  const find=name=>host.querySelectorAll('button').find(b=>b.textContent===name)
+  await find('检查可复核清理').onclick()
+  find('全选本页候选').onclick()
+  find('清理选中工作树').onclick()
+  const confirm=find('确认清理以上工作树')
+  const inflight=confirm.onclick();confirm.onclick()
+  active=false
+  finish([{id,status:'removed',reasons:[]}]);await inflight
+  assert.equal(calls.length,2)
+  assert.doesNotMatch(host.textContent,/已移除/)
+})
+
+test('保留项只补当前只读清单精确路径的已知关联工单，歧义、路径别名或其他项目不猜测',async()=>{
+  const root='E:\\project', prefix='E:/project/.ao/worktrees/'
+  const owner=(name,id,title,more={})=>entry({
+    path:root+'\\.ao\\worktrees\\'+name,displayPath:'.ao/worktrees/'+name,
+    task:{id,title,status:'done'},...more
+  })
+  const rows=['A-known','A-unknown','A-duplicate','A-wrongCase','A-ambiguous-run','A-ambiguous-task','A-external','A-collision']
+    .map(name=>({id:name,path:prefix+name,reasons:[name==='A-ambiguous-run'?'owner-unknown-or-ambiguous':
+      name==='A-ambiguous-task'?'owner-task-unknown-or-ambiguous':'locked-or-prunable']}))
+  rows.push({id:'other',path:'E:/other/.ao/worktrees/A-known',reasons:['outside-owned-A-worktrees']})
+  const fresh={ok:true,root,entries:[
+    owner('A-known','T-42','<b>保留的历史交付</b>'),owner('A-not-exact','NOT-ALIAS','basename',{displayPath:prefix+'A-unknown'}),
+    owner('A-duplicate','NOT-A','任务A'),owner('A-duplicate','NOT-B','任务B'),
+    owner('A-WrongCase','NOT-CASE','大小写不同'),
+    owner('A-ambiguous-run','NOT-LATEST','清单最新不等于唯一归属'),
+    owner('A-ambiguous-task','NOT-TASK','同任务ID歧义'),
+    owner('A-external','NOT-EXTERNAL','不属当前项目',{kind:'external',insideProject:false}),
+    owner('A-collision','NOT-DISPLAY','同名但异路径',{path:'E:\\other\\.ao\\worktrees\\A-collision'})
+  ]}
+  const calls=[]
+  let currentInventory=fresh
+  const host=board.openWorktrees({doc:documentFixture(),cleanupCurrent:()=>true,call:async m=>{
+    calls.push(m)
+    return m==='worktree.inventory'?currentInventory:{ok:true,root,candidates:[],protected:rows}
+  }},{ok:true,root,entries:[owner('A-known','PREVIOUS','过期清单')]})
+  const check=()=>host.querySelectorAll('button').find(b=>b.textContent==='检查可复核清理').onclick()
+  const kept=()=>host.querySelectorAll('p').filter(p=>p.textContent.startsWith('E:/') && p.textContent.includes(' · '))
+  await check()
+  assert.deepEqual(calls,['worktree.cleanup.plan','worktree.inventory'])
+  assert.equal(host.querySelectorAll('input').length,0)
+  assert.equal(kept().length,rows.length)
+  assert.match(kept()[0].textContent,/清单关联工单：T-42 · <b>保留的历史交付<\/b> · locked-or-prunable/)
+  assert.equal(host.querySelectorAll('b').length,0)
+  for(const line of kept().slice(1))assert.match(line.textContent,/未提供工单/)
+  currentInventory={...fresh,root:'E:\\other'}
+  await check()
+  assert.match(kept()[0].textContent,/未提供工单/)
+  assert.doesNotMatch(kept()[0].textContent,/T-42|PREVIOUS/)
+  currentInventory={ok:false,error:'当前清单不可读'}
+  await check()
+  assert.match(kept()[0].textContent,/未提供工单/)
+})
+
+test('切换项目后忽略为保留行发起的迟到只读清单',async()=>{
+  const root='E:\\old', path='E:\\old\\.ao\\worktrees\\A-1'
+  let resolveInventory, inventoryStarted, live=true
+  const started=new Promise(resolve=>{inventoryStarted=resolve})
+  const host=board.openWorktrees({doc:documentFixture(),cleanupCurrent:()=>live,call:async m=>{
+    if(m==='worktree.inventory')return new Promise(resolve=>{resolveInventory=resolve;inventoryStarted()})
+    return {ok:true,root,candidates:[],protected:[{id:'p',path,reasons:['locked-or-prunable']}]}
+  }},{ok:true,root,entries:[]})
+  const inflight=host.querySelectorAll('button').find(b=>b.textContent==='检查可复核清理').onclick()
+  await started
+  live=false
+  resolveInventory({ok:true,root,entries:[entry({path,task:{id:'T-STALE',title:'旧项目的工单'}})]})
+  await inflight
+  assert.doesNotMatch(host.textContent,/旧项目的工单|locked-or-prunable/)
 })

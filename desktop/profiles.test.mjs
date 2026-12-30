@@ -1,7 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import vm from 'node:vm'
+import { Core } from '../src/core.ts'
+import { initializePublication } from '../src/repository-verification.ts'
+import { checkedCommand } from './bridge.mjs'
 
 const source = await readFile(new URL('profiles.js', import.meta.url), 'utf8')
 
@@ -150,6 +155,70 @@ test('保存参数只包含执行配置白名单并保留路由修订', () => {
   assert.equal(routing.source, '看板')
   assert.equal(ui.routingRevision({history: [{kind: 'routing', revision: 7}]}), 7)
   assert.equal(ui.routingRevision({history: []}), 0)
+})
+
+test('ACP 自动模式在表单中独立显示，可明确切换为调度审批', () => {
+  const {profiles} = ui.sanitizeState({profiles: [
+    {id: 'acp-auto', name: 'ACP', adapter: 'acp', permissionMode: 'read-only', acpMode: 'auto', revision: 3},
+    {id: 'acp-manual', adapter: 'acp', acpMode: 'private-native-mode'},
+    {id: 'dsh', adapter: 'dsh', acpMode: 'auto'},
+  ]})
+  const [automatic, manual, unrelated] = profiles
+  assert.equal(ui.approvalReviewer(automatic), 'acp_auto')
+  assert.equal(ui.approvalReviewer(manual), 'user')
+  assert.equal(manual.acpMode, undefined)
+  assert.equal(unrelated.acpMode, undefined)
+  const draft = ui.profileDraft(automatic, 'edit', {profiles})
+  assert.equal(draft.approvalsReviewer, 'acp_auto')
+  assert.equal(ui.profilePayload(draft).acpMode, 'auto')
+  assert.deepEqual(plain(ui.profilePayload({...draft, permissionMode: 'workspace-write', approvalsReviewer: 'user'})), {
+    id: 'acp-auto', name: 'ACP', adapter: 'acp', workdir: '', source: '看板', expectedRevision: 3,
+    permissionMode: 'workspace-write', approvalsReviewer: 'user',
+  })
+})
+
+test('profile.save IPC only forwards supported ACP mode values', () => {
+  const save = params => checkedCommand('profile.save', {id:'p', adapter:'acp', ...params})
+  assert.equal(Object.hasOwn(save({}), 'acpMode'), false)
+  for (const acpMode of ['auto', 'ask', '']) assert.equal(save({acpMode}).acpMode, acpMode)
+  for (const acpMode of [' AUTO ', 'default', 'custom-native-mode', null, true, {}]) {
+    assert.throws(() => save({acpMode}), /acpMode/)
+  }
+})
+
+test('桌面经 IPC 保存 ACP 自动模式和调度审批', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'ao-desktop-acp-'))
+  const root = join(directory, 'project')
+  await initializePublication(root)
+  const core = new Core(root)
+  t.after(async () => {
+    core.store.db.close()
+    await rm(directory, {recursive: true, force: true, maxRetries: 5, retryDelay: 50})
+  })
+
+  const {id} = await core.request('profile.save', {
+    id: 'acp-auto', name: 'ACP', adapter: 'acp', permissionMode: 'read-only', acpMode: 'auto',
+  })
+  const readDraft = async () => {
+    const profiles = await core.request('profiles.state')
+    return ui.profileDraft(profiles.profiles.find(profile => profile.id === id), 'edit', profiles)
+  }
+  const save = draft => core.request('profile.save', checkedCommand('profile.save', ui.profilePayload(draft)))
+
+  const draft = await readDraft()
+  assert.equal(draft.approvalsReviewer, 'acp_auto')
+  const renamed = await save({...draft, name: '已改名的 ACP'})
+  assert.equal(renamed.name, '已改名的 ACP')
+  assert.equal(renamed.permissionMode, 'read-only')
+  assert.equal(renamed.acpMode, 'auto')
+
+  const automatic = await readDraft()
+  assert.equal(automatic.approvalsReviewer, 'acp_auto')
+  const manual = await save({...automatic, permissionMode: 'workspace-write', approvalsReviewer: 'user'})
+  assert.equal(manual.permissionMode, 'workspace-write')
+  assert.equal(manual.approvalsReviewer, 'user')
+  assert.equal(manual.acpMode, undefined)
+  assert.equal((await readDraft()).approvalsReviewer, 'user')
 })
 
 test('共享预设只保留白名单字段，并保留共享修订与错误', () => {

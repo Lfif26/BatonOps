@@ -8,8 +8,9 @@ import { publicArchitecture } from './pack-portable.mjs'
 const ROOT = realpathSync(fileURLToPath(new URL('../', import.meta.url)))
 const options = { verify: false, json: false }
 const publicFiles = new Set([
+  '必读-先看我-如何启动.txt',
   '.gitignore', 'AGENTS.md', 'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md', 'package.json',
-  'ao.cmd', '主控创建提示词.txt', '启动调度.cmd', '安装Electron-45.4.1（预计2至10分钟）.cmd',
+  'ao.cmd', '主控创建提示词.txt', '主控操作规则.md', '启动调度.cmd', '安装Electron-45.4.1（预计2至10分钟）.cmd',
   '.github/workflows/ci-verify.yml', 'config/rule-index.json', 'config/trusted-policy-baseline.json',
   'docs/README.md', 'docs/开发计划.md', 'docs/business-architecture.json', 'docs/business-architecture.example.json',
   'docs/milestone-acceptance.json', 'docs/quickstart.md', 'docs/reference/dsh-bridge.md', 'docs/dsh-sessions.md',

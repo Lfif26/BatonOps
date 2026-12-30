@@ -551,3 +551,53 @@ textarea.ao-input { block-size: auto; min-block-size: calc(var(--ao-control-h-md
   border-inline-start-color: var(--ao-danger-solid);
 }
 .ao-insp-actions { display: flex; flex-wrap: wrap; gap: var(--ao-space-2); }
+#dialog.unified-settings {
+  width: min(calc(var(--ao-dialog-w-lg) - var(--ao-space-10)), 92vw);
+  height: min(var(--ao-dialog-w-md), calc(100vh - var(--ao-space-10) * 2));
+  max-height: none;
+  background: var(--ao-bg-surface-1);
+  color: var(--ao-text-primary);
+  border-color: var(--ao-border-hairline);
+  --ink: var(--ao-text-primary);
+  --muted: var(--ao-text-secondary);
+  --line: var(--ao-border-hairline);
+}
+#dialog.unified-settings > form {
+  display: grid;
+  height: 100%;
+  max-height: none;
+  grid-template-columns: calc(var(--ao-space-12) * 3 + var(--ao-space-3)) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0,1fr) auto auto;
+}
+#dialog.unified-settings .panel-head { grid-column: 1 / -1; }
+#settings-tabs:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ao-space-1);
+  background: var(--ao-bg-surface-2);
+  padding: var(--ao-space-3);
+  grid-row: 2 / -1;
+}
+#dialog.unified-settings :is(#fields,#form-error,#dialog-actions) { grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+#dialog.unified-settings #fields { overflow: auto; min-height: 0; }
+#dialog.unified-settings :is(details,section) { margin-block-end: var(--ao-space-3); }
+#dialog.unified-settings summary { cursor: pointer; font-weight: var(--ao-fw-semibold); padding-block: var(--ao-space-2); }
+#dialog.unified-settings :is(input,select,textarea,button:not(.primary):not(.danger),.plugin,.field) {
+  background: var(--ao-bg-surface-1);
+  color: var(--ao-text-primary);
+  border-color: var(--ao-border-hairline);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+#dialog.unified-settings :is(label,span,p,h3,.subtle) { color: var(--ao-text-primary); }
+#dialog.unified-settings #settings-tabs button { text-align: start; border: none; padding: var(--ao-space-3); background: var(--ao-bg-surface-2); }
+#dialog.unified-settings #settings-tabs button:hover { background: var(--ao-bg-hover); }
+#dialog.unified-settings #settings-tabs button[aria-selected="true"] { background: var(--ao-bg-selected); color: var(--ao-accent-fg); }
+.inbox-attention { display: grid; flex: none; gap: var(--ao-space-1); max-height: 25vh; overflow: auto; }
+.inbox-attention .ao-btn { justify-content: flex-start; white-space: normal; overflow-wrap: anywhere; height: auto; }
+#fields > textarea[readonly] { width: 100%; box-sizing: border-box; background: var(--ao-bg-surface-1); color: var(--ao-text-primary); }
+#dialog.unified-settings #dialog-actions .primary {
+  background: var(--ao-accent-solid);
+  color: var(--ao-text-on-solid);
+}

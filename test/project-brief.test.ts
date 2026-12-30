@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { once } from 'node:events'
+import { rm } from 'node:fs/promises'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -95,12 +95,30 @@ function commit(root: string, message: string) {
   return git(root, ['rev-parse', 'HEAD'])
 }
 
-async function waitFor(check: () => boolean, label: string) {
-  for (let index = 0; index < 200; index += 1) {
+async function waitFor(check: () => boolean, label: string, attempts = 200) {
+  for (let index = 0; index < attempts; index += 1) {
     if (check()) return
     await delay(10)
   }
   throw new Error(label)
+}
+
+function reviewSettled(core: Core, taskId: string) {
+  return core.store.task(taskId).status === 'review' &&
+    ![...core.live.values()].some(run => run.taskId === taskId)
+}
+
+async function closeCore(core: Core) {
+  if (!core.store.db.isOpen) return
+  let idle = false
+  core.onIdleClose = () => { idle = true }
+  await core.request('shutdown', {mode: 'stop'})
+  await waitFor(() => idle, '测试 Core 未完成收尾', 1500)
+  core.store.db.close()
+}
+
+function removeFixture(root: string) {
+  return rm(root, {recursive: true, force: true, maxRetries: 8, retryDelay: 100})
 }
 
 test('项目导览按真实工作树基线复用有界索引，只补真实增量与相关工单', () => {
@@ -354,7 +372,10 @@ test('Core 新工单带项目导览和测试边界，同会话恢复不重发', 
     },
   })
   const core = new Core(root, registry)
-  t.after(() => core.store.db.close())
+  t.after(async () => {
+    await closeCore(core)
+    await removeFixture(root)
+  })
 
   const dependency = await core.request('task.create', {
     title: '前置接口', prompt: '依赖说明', acceptance: '接口可用', profileId: 'dsh',
@@ -365,14 +386,14 @@ test('Core 新工单带项目导览和测试边界，同会话恢复不重发', 
     dependencies: [dependency.id],
   })
   await core.request('task.dispatch', {id: task.id})
-  await waitFor(() => prompts.length === 1 && core.store.task(task.id).status === 'review', '首轮执行未完成')
+  await waitFor(() => prompts.length === 1 && reviewSettled(core, task.id), '首轮执行未完成')
   assert.match(prompts[0], /项目导览/)
   assert.match(prompts[0], /前置接口/)
   assert.ok(prompts[0].includes(WORKER_TEST_POLICY))
 
   const firstRun = core.store.latest(task.id)
   await core.request('task.resume', {id: task.id, text: '接续当前会话', fromRunId: firstRun.id})
-  await waitFor(() => prompts.length === 2 && core.store.task(task.id).status === 'review', '同树恢复未完成')
+  await waitFor(() => prompts.length === 2 && reviewSettled(core, task.id), '同树恢复未完成')
   assert.match(prompts[1], /同树恢复 · 增量上下文/)
   assert.ok(prompts[1].includes('接续当前会话'))
   assert.ok(prompts[1].includes('沿用工单  ' + task.id + '  ' + task.title))
@@ -437,18 +458,25 @@ test('Worker 查询指引支持含空格、单引号和 $release 的路径', {ti
     },
   })
   const core = new Core(root, registry)
-  let databaseOpen = true
   let service: ChildProcess | null = null
   t.after(async () => {
-    if (databaseOpen) {
-      try { core.store.db.close() } catch {}
+    await closeCore(core)
+    const child = service
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = () => child.exitCode !== null || child.signalCode !== null
+      try {
+        await call(root, 'shutdown', {mode: 'stop'}, 3000)
+        await waitFor(exited, '临时项目服务未正常退出', 500)
+      } finally {
+        if (!exited()) {
+          child.kill('SIGKILL')
+          await waitFor(exited, '临时项目服务仍未退出', 500)
+        }
+        await removeFixture(root)
+      }
+    } else {
+      await removeFixture(root)
     }
-    if (service && service.exitCode === null) {
-      const exited = once(service, 'exit')
-      service.kill('SIGKILL')
-      await Promise.race([exited, delay(5000)])
-    }
-    rmSync(root, {recursive: true, force: true, maxRetries: 20, retryDelay: 100})
   })
 
   const task = await core.request('task.create', {
@@ -456,7 +484,7 @@ test('Worker 查询指引支持含空格、单引号和 $release 的路径', {ti
     acceptance: '任务查询命中主项目和本工单', profileId: 'dsh',
   })
   await core.request('task.dispatch', {id: task.id})
-  await waitFor(() => calls.length === 1 && core.store.task(task.id).status === 'review', '空间路径派单未完成')
+  await waitFor(() => calls.length === 1 && reviewSettled(core, task.id), '空间路径派单未完成')
   const worker = calls[0]
   const guidance = worker.prompt.split('\n').find(line => line.startsWith('按需查询'))
   assert.ok(guidance, '派单提示缺少按需查询指引')
@@ -523,8 +551,7 @@ test('Worker 查询指引支持含空格、单引号和 $release 的路径', {ti
   assert.equal(explicit.worktree, realpathSync(root))
   assert.deepEqual(explicit.index.entries, ['README.md', 'docs/开发计划.md', 'src/index.ts'])
 
-  core.store.db.close()
-  databaseOpen = false
+  await closeCore(core)
   service = spawn(process.execPath,
     ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/server.ts', import.meta.url)), root],
     {cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']})
@@ -584,11 +611,11 @@ test('Core 派单不为新单、角色工单与同会话恢复附带全局入口
   })
   const core = new Core(root, registry)
   t.after(async () => {
-    try { await core.request('shutdown', {mode: 'stop'}) } catch {}
-    try { core.store.db.close() } catch {}
+    await closeCore(core)
+    await removeFixture(root)
   })
   await core.request('module.save', {id: 'review', enabled: true, profileId: 'dsh'})
-  await core.request('policy.save', {autoQualityReview: false})
+  await core.request('policy.save', {autoQualityReview: false, manualAcceptance: true})
 
   const task = await core.request('task.create', {
     title: '入口索引去重',
@@ -597,7 +624,7 @@ test('Core 派单不为新单、角色工单与同会话恢复附带全局入口
     profileId: 'dsh',
   })
   await core.request('task.dispatch', {id: task.id})
-  await waitFor(() => prompts.length === 1 && core.store.task(task.id).status === 'review', '新单未完成')
+  await waitFor(() => prompts.length === 1 && reviewSettled(core, task.id), '新单未完成')
   const firstRun = core.store.latest(task.id)
   const fresh = prompts[0]
   assert.equal(fresh.role, 'worker')
@@ -614,7 +641,7 @@ test('Core 派单不为新单、角色工单与同会话恢复附带全局入口
 
   const followup = '接续当前会话，复核 src/core.ts 和 feature.txt 的交付证据'
   await core.request('task.resume', {id: task.id, text: followup, fromRunId: firstRun.id})
-  await waitFor(() => prompts.length === 2 && core.store.task(task.id).status === 'review', '同会话恢复未完成')
+  await waitFor(() => prompts.length === 2 && reviewSettled(core, task.id), '同会话恢复未完成')
   const resumed = prompts[1]
   assert.equal(resumed.sessionId, 'worker-session')
   assert.equal(resumed.cwd, fresh.cwd)

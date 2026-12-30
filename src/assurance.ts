@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { redact, type Store } from './store.ts'
+import type { Store } from './store.ts'
+import { decodeStoredText, redactAssuranceField, scanReviewDocument, STORED_REDACTED } from './snapshot-summary.ts'
 
 /**
  * 常驻质量审查与 Git 集成角色的证据记录。
@@ -152,54 +153,45 @@ function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
-/** AO_VERDICT 行统一解析入口：允许 Tab、多个空白等分隔，正文脱敏与结论解析共用。 */
-const verdictLinePattern = /^AO_VERDICT\s+(\{.*\})$/
-
-export function sanitize(value: unknown): string {
-  // AO_VERDICT may contain JSON-escaped newlines, tabs and quotes. Basic
-  // credentials can be wrapped in Markdown or JSON quotes, and URL userinfo
-  // may appear with escaped slashes.
-  const credentialsRedacted = String(value ?? '')
-    .replace(/(\b|\\[nrt])(Basic(?:[ \t]|\\t|\\u0020|\\u0009)+)(?:(`|"|'|\\")([A-Za-z0-9._~+/-]+=*)\3|([A-Za-z0-9._~+/-]+=*))/gi, (_, p1, p2, q) => `${p1}${p2}${q ?? ''}[已隐藏]${q ?? ''}`)
-    .replace(/(\b[a-z][a-z0-9+.-]*(?::|\\u003a)(?:\\\/|\\u002f|\/){2})(?:[^/?#\s"<>\\]|\\u(?!002f|003f|0023|0022|0020|0009|000a|000d|0040)[0-9a-f]{4})+(?:@|\\u0040)/gi, '$1[已隐藏]@')
-    .replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|password|passwd)\b(?:\\?["'])?\s*[:=]\s*)(\\?["'])(?:(?!\2)[^\r\n])*\2/gi,
-      '$1[已隐藏]')
-  return redact(credentialsRedacted)
-    .replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|password|passwd)\b\s*["']?\s*[:=]\s*["']?)(?:\[已隐藏\]|[^"'\s,;}\]]+)/gi,
-      '$1[已隐藏]')
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[已隐藏]')
+function sanitizeText(value: unknown, forStorage: boolean): string {
+  return redactAssuranceField(String(value ?? ''), forStorage ? 'storage' : 'display')
 }
 
-/**
- * 审查结果首次落盘前脱敏。AO_VERDICT 行按共享的解析规则识别，JSON 解析后
- * 对键和字符串值递归脱敏，覆盖 \/、\u002f 等 JSON 转义；其余正文行直接按
- * 普通文本脱敏。
- */
-function sanitizeVerdictNode(value: unknown): unknown {
-  if (typeof value === 'string') return sanitize(value)
-  if (Array.isArray(value)) return value.map(sanitizeVerdictNode)
-  if (value && typeof value === 'object') {
-    const result: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value)) result[sanitize(key)] = sanitizeVerdictNode(item)
-    return result
+export function sanitize(value: unknown): string {
+  return sanitizeText(value, false)
+}
+
+export function sanitizeForStorage(value: unknown): string {
+  return sanitizeText(value, true)
+}
+
+export function clipStoredToDisplayLimit(stored: string, limit: number): string {
+  let remaining = limit
+  let end = 0
+  const units = /\[\[已隐藏\]\]|./gsu
+  for (let unit; (unit = units.exec(stored)); ) {
+    const width = unit[0] === STORED_REDACTED ? '[已隐藏]'.length : unit[0].length
+    if (width > remaining) break
+    remaining -= width
+    end = units.lastIndex
   }
-  return value
+  return stored.slice(0, end).trimEnd()
+}
+
+function mapReviewResult(value: unknown, output: 'display' | 'storage') {
+  return scanReviewDocument(String(value ?? '').replace(/\r\n/g, '\n'), output)
 }
 
 export function sanitizeReviewResult(value: unknown): string {
-  const source = String(value ?? '').replace(/\r\n/g, '\n')
-  return source.split('\n').map(line => {
-    const match = verdictLinePattern.exec(line.trim())
-    if (!match) return sanitize(line)
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(match[1])
-    } catch {
-      return sanitize(line)
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return sanitize(line)
-    return 'AO_VERDICT ' + JSON.stringify(sanitizeVerdictNode(parsed))
-  }).join('\n')
+  return decodeReviewResult(sanitizeReviewResultForStorage(value))
+}
+
+export function sanitizeReviewResultForStorage(value: unknown): string {
+  return mapReviewResult(value, 'storage').text
+}
+
+export function decodeReviewResult(stored: string): string {
+  return mapReviewResult(stored, 'display').text
 }
 
 function bindingOf(input: {
@@ -390,6 +382,13 @@ export function normalizeScopeNote(value: unknown): string | undefined {
   return sanitize(value).trim().slice(0, 2000).trimEnd() || undefined
 }
 
+export function normalizeScopeNoteForStorage(value: unknown): {display?: string; stored?: string} {
+  if (value == null) return {}
+  if (typeof value !== 'string') throw new Error('scopeNote 必须是字符串')
+  const stored = clipStoredToDisplayLimit(sanitizeForStorage(value).trim(), 2000)
+  return stored ? {display: decodeStoredText(stored), stored} : {}
+}
+
 export function isGitOid(value: unknown): value is string {
   return typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value)
 }
@@ -473,9 +472,7 @@ export function roleReviewPrompt(input: RoleReviewPromptInput): string {
 
 interface Verdict {
   decision: RoleReviewDecision
-  revision: string
   evidence: string[]
-  suggestions?: string[]
 }
 
 class UnverifiedReviewEvidence extends Error {}
@@ -493,7 +490,7 @@ class RoleReviewRevisionMismatch extends Error {
   constructor(revision: unknown, record: RoleReview) {
     super(roleReviewRevisionMismatchMessage)
     this.diagnostic = {
-      parsedRevision: typeof revision === 'string' ? sanitize(revision).slice(0, 256) : null,
+      parsedRevision: typeof revision === 'string' ? revision : null,
       registeredRevision: record.revision,
       roleReviewId: record.id,
       roleReviewStatus: record.status
@@ -501,34 +498,32 @@ class RoleReviewRevisionMismatch extends Error {
   }
 }
 
-function verdictOf(value: string, record: RoleReview): Verdict {
-  const lines = value.replace(/\r\n/g, '\n').trimEnd().split('\n')
-  const line = lines[lines.length - 1]?.trim() ?? ''
-  const match = verdictLinePattern.exec(line)
-  if (!match) throw new Error('审查结果缺少结尾 AO_VERDICT 标志')
-  let parsed: any
-  try {
-    parsed = JSON.parse(match[1])
-  } catch {
-    throw new Error('AO_VERDICT 不是有效 JSON')
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('AO_VERDICT 必须是对象')
+function parseVerdict(value: string): any {
+  const source = value.replace(/\r\n/g, '\n').trimEnd()
+  const candidate = mapReviewResult(source, 'display').candidates.at(-1)
+  if (!candidate?.formal || candidate.end !== source.length) throw new Error('审查结果缺少结尾 AO_VERDICT 标志')
+  if (!candidate.valid) throw new Error('AO_VERDICT 不是有效 JSON')
+  return JSON.parse(source.slice(candidate.jsonStart, candidate.end))
+}
+
+const displayReviewPoint = (value: string) => sanitize(value).slice(0, 4000)
+const clipReviewPoint = (value: string) => clipStoredToDisplayLimit(value, 4000)
+const storedReviewPoint = (value: string) => clipReviewPoint(sanitizeForStorage(value))
+
+function reviewPoints(value: unknown, format: (text: string) => string): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && !!item.trim())
+      .map(item => format(item.trim()))
+    : []
+}
+
+function verdictOf(parsed: ReturnType<typeof parseVerdict>, record: RoleReview): Verdict {
   if (!decisions.has(parsed.decision)) throw new Error('审查结论必须是 pass、changes 或 blocked')
   if (parsed.revision !== record.revision) throw new RoleReviewRevisionMismatch(parsed.revision, record)
   if (!Array.isArray(parsed.evidence)) throw new Error('审查证据必须是数组')
-  const evidence = parsed.evidence
-    .filter((item: unknown): item is string => typeof item === 'string' && !!item.trim())
-    .map((item: string) => sanitize(item.trim()).slice(0, 4000))
+  const evidence = reviewPoints(parsed.evidence, displayReviewPoint)
   if (!evidence.length) throw new Error('审查结果至少需要一条具体事实')
-  // Suggestions are advisory only. Invalid optional data never changes the
-  // required evidence, revision, or decision checks above.
-  const suggestions = Array.isArray(parsed.suggestions)
-    ? parsed.suggestions
-      .filter((item: unknown): item is string => typeof item === 'string' && !!item.trim())
-      .map((item: string) => sanitize(item.trim()).slice(0, 4000))
-    : []
-  return {decision: parsed.decision, revision: parsed.revision, evidence,
-    ...(suggestions.length ? {suggestions} : {})}
+  return {decision: parsed.decision, evidence}
 }
 
 function assertFreshReviewEvidence(store: Store, session: ReviewSession, record: RoleReview,
@@ -560,26 +555,26 @@ function normalizedResult(value: unknown): string {
   return String(value ?? '').replace(/\r\n/g, '\n').trim()
 }
 
-function invalidEvidence(value: string): string[] {
-  const lines = value.replace(/\r\n/g, '\n').trimEnd().split('\n')
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index].trim()
-    const candidate = line.startsWith('AO_VERDICT ')
-      ? line.slice('AO_VERDICT '.length)
-      : line.startsWith('{') ? line : ''
-    if (!candidate) continue
-    try {
-      const parsed = JSON.parse(candidate)
-      if (!parsed || !Array.isArray(parsed.evidence)) continue
-      const evidence = parsed.evidence
-        .filter((item: unknown): item is string => typeof item === 'string' && !!item.trim())
-        .map((item: string) => sanitize(item.trim()).slice(0, 4000))
-      if (evidence.length) return evidence.slice(0, 10)
-    } catch {
-      // Fall through to the bounded raw excerpt below.
-    }
+export function reviewResultHash(value: string): string {
+  return createHash('sha256').update(normalizedResult(value)).digest('hex')
+}
+
+function invalidEvidence(value: string, format: 'display' | 'stored' | 'storage'): string[] {
+  const formatPoint = format === 'display' ? displayReviewPoint : format === 'stored' ? clipReviewPoint : storedReviewPoint
+  const source = value.replace(/\r\n/g, '\n').trimEnd()
+  const scanned = mapReviewResult(source, format === 'display' ? 'display' : 'storage')
+  for (let index = scanned.candidates.length - 1; index >= 0; index--) {
+    const candidate = scanned.candidates[index]
+    if (!candidate.valid) continue
+    const parsed = JSON.parse(source.slice(candidate.jsonStart, candidate.end))
+    const evidence = reviewPoints(parsed.evidence, formatPoint)
+    if (evidence.length) return evidence.slice(0, 10)
   }
-  const tail = sanitize(value.trimEnd()).slice(-1600)
+  const safe = scanned.text
+  let start = Math.max(0, safe.length - 1600)
+  const marker = safe.lastIndexOf(STORED_REDACTED, start - 1)
+  if (start > 0 && marker >= 0 && marker + STORED_REDACTED.length > start) start = marker + STORED_REDACTED.length
+  const tail = safe.slice(start)
   return [tail ? '无效审查输出末尾：' + tail : '真实执行结果没有可解析的审查证据']
 }
 
@@ -644,17 +639,35 @@ export function finishRoleReview(store: Store, input: FinishRoleReviewInput): Fi
 
   if (prepared.duplicate) return rowToReview(prepared.row) as FinishedRoleReview
   const record = rowToReview(prepared.row)
+  const saved = store.get('workflow.reviewResultStored.' + childRunId)
+  const stored = typeof saved?.stored === 'string' && saved.hash === reviewResultHash(actual) &&
+    normalizedResult(decodeReviewResult(saved.stored)) === actual ? normalizedResult(saved.stored) : undefined
+  const result = (stored === undefined ? sanitizeReviewResult(actual) : actual).slice(0, 18000)
+  let storedVerdict: ReturnType<typeof parseVerdict> | undefined
+  if (stored !== undefined) {
+    try { storedVerdict = parseVerdict(stored) }
+    catch { /* A matched side record can still contain invalid review output. */ }
+  }
 
+  let parsed: ReturnType<typeof parseVerdict>
   let verdict: Verdict
   try {
-    verdict = verdictOf(actual, record)
+    parsed = parseVerdict(actual)
+    verdict = verdictOf(parsed, record)
     const inherited: ReviewSession | null = record.roleId === 'review'
       ? store.get('workflow.reviewSession.' + childTaskId) : null
     if (inherited?.sessionId === sessionId) assertFreshReviewEvidence(store, inherited, record, childRun, verdict)
   } catch (error) {
-    const message = sanitize(error instanceof Error ? error.message : String(error))
-    const diagnostic = error instanceof RoleReviewRevisionMismatch ? error.diagnostic : undefined
-    const evidence = error instanceof UnverifiedReviewEvidence ? [message] : invalidEvidence(actual)
+    const message = sanitizeForStorage(error instanceof Error ? error.message : String(error))
+    const diagnostic = error instanceof RoleReviewRevisionMismatch ? {...error.diagnostic} : undefined
+    if (diagnostic?.parsedRevision != null) {
+      const revision = storedVerdict?.revision ?? sanitizeForStorage(diagnostic.parsedRevision)
+      diagnostic.parsedRevision = clipStoredToDisplayLimit(revision, 256)
+    }
+    const eventEvidence = error instanceof UnverifiedReviewEvidence ? [message]
+      : stored === undefined ? invalidEvidence(actual, 'storage') : invalidEvidence(stored, 'stored')
+    const displayEvidence = stored !== undefined || error instanceof UnverifiedReviewEvidence
+      ? eventEvidence.map(decodeStoredText) : invalidEvidence(actual, 'display')
     return store.transaction(() => {
       const current = store.db.prepare('SELECT * FROM role_reviews WHERE id=?').get(record.id) as any
       if (current?.decision) return rowToReview(current) as FinishedRoleReview
@@ -662,18 +675,23 @@ export function finishRoleReview(store: Store, input: FinishRoleReviewInput): Fi
         throw new Error('角色审查记录已变化，请重新读取后重试')
       }
       const at = new Date().toISOString()
-      const result = sanitize(actual).slice(0, 18000)
       const eventSeq = store.event('role.review.blocked', message, record.taskId, record.runId, {
         childTaskId, childRunId, roleId: record.roleId, revision: record.revision,
-        targetHead: record.targetHead, evidence, lastError: message, ...(diagnostic ? {diagnostic} : {})
+        targetHead: record.targetHead, evidence: eventEvidence, lastError: message, ...(diagnostic ? {diagnostic} : {})
       })
       store.db.prepare(`UPDATE role_reviews SET status='blocked',decision='blocked',evidence=?,result=?,
         lastError=?,finishedEventSeq=?,finishedAt=?,updatedAt=? WHERE id=? AND status='pending'`)
-        .run(JSON.stringify(evidence), result, message.slice(0, 1000), eventSeq, at, at, record.id)
+        .run(JSON.stringify(displayEvidence), result, decodeStoredText(message).slice(0, 1000), eventSeq, at, at, record.id)
       return rowToReview(store.db.prepare('SELECT * FROM role_reviews WHERE id=?').get(record.id)) as FinishedRoleReview
     })
   }
 
+  const eventVerdict = storedVerdict ?? parsed
+  const format = storedVerdict ? clipReviewPoint : storedReviewPoint
+  const eventEvidence = reviewPoints(eventVerdict.evidence, format)
+  // Historical Runs can already contain display markers. Keep their verdict evidence for repair prompts.
+  const displayEvidence = storedVerdict ? eventEvidence.map(decodeStoredText) : verdict.evidence
+  const suggestions = reviewPoints(eventVerdict.suggestions, format)
   return store.transaction(() => {
     const current = store.db.prepare('SELECT * FROM role_reviews WHERE id=?').get(record.id) as any
     if (current?.decision) return rowToReview(current) as FinishedRoleReview
@@ -681,16 +699,15 @@ export function finishRoleReview(store: Store, input: FinishRoleReviewInput): Fi
       throw new Error('角色审查记录已变化，请重新读取后重试')
     }
     const at = new Date().toISOString()
-    const result = sanitize(actual).slice(0, 18000)
     const eventSeq = store.event('role.review.finished',
       roleTitles[record.roleId] + '结论：' + verdict.decision, record.taskId, record.runId, {
         childTaskId, childRunId, roleId: record.roleId, revision: record.revision,
-        targetHead: record.targetHead, decision: verdict.decision, evidence: verdict.evidence,
-        ...(verdict.suggestions ? {suggestions: verdict.suggestions} : {})
+        targetHead: record.targetHead, decision: verdict.decision, evidence: eventEvidence,
+        ...(suggestions.length ? {suggestions} : {})
       })
     store.db.prepare(`UPDATE role_reviews SET status=?,decision=?,evidence=?,result=?,
       lastError='',finishedEventSeq=?,finishedAt=?,updatedAt=? WHERE id=? AND status='pending'`)
-      .run(verdict.decision, verdict.decision, JSON.stringify(verdict.evidence), result,
+      .run(verdict.decision, verdict.decision, JSON.stringify(displayEvidence), result,
         eventSeq, at, at, record.id)
     return rowToReview(store.db.prepare('SELECT * FROM role_reviews WHERE id=?').get(record.id)) as FinishedRoleReview
   })

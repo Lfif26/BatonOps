@@ -357,7 +357,7 @@ test('Lite setup activates only a verified stage; failures preserve the previous
   const mismatch=(err:any)=>err.status!==0 && /SHA-256 不匹配/.test(err.stderr)
   assert.throws(()=>run(setup),mismatch)
   assert.deepEqual(readdirSync(parent),[])
-  assert.throws(()=>run(ui),(err:any)=>/未找到桌面运行文件/.test(err.stderr))
+  assert.throws(()=>run(ui),(err:any)=>/BatonOps Lite 轻量包.*Full 完整包/.test(err.stderr))
   mkdirSync(dist,{recursive:true})
   writeFileSync(path.join(dist,'version'),'45.4.1')
   writeFileSync(exe,'mock-electron-binary')
@@ -425,6 +425,9 @@ test('pack-portable supports --no-electron (-lite), coexists with --with-electro
   assert.equal(existsSync(path.join(stagedNoElectron, 'scripts/electron-integrity.mjs')), true)
   assert.equal(existsSync(path.join(stagedNoElectron, 'src', 'repository-verification.ts')), true)
   for (const stage of [fullStageSummary.stageDir, stagedNoElectron]) {
+    for (const file of ['必读-先看我-如何启动.txt', '主控操作规则.md']) {
+      assert.deepEqual(readFileSync(path.join(stage, file)), readFileSync(path.join(REPO_ROOT, file)))
+    }
     assert.equal(existsSync(path.join(stage, 'scripts/check-oss-readiness.mjs')), false)
     checkPublicArchitecture(stage)
   }
@@ -449,7 +452,7 @@ test('pack-portable supports --no-electron (-lite), coexists with --with-electro
       ['--disable-warning=ExperimentalWarning', path.join(stagedNoElectron, 'src', 'cli.ts'), 'ui'],
       { cwd: stagedNoElectron, env: cleanEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
     ),
-    err => /未找到桌面运行文件/.test(String((err as any)?.stderr ?? ''))
+    err => /BatonOps Lite 轻量包.*Full 完整包/.test(String((err as any)?.stderr ?? ''))
   )
   assert.throws(
     () => execFileSync(
@@ -457,7 +460,7 @@ test('pack-portable supports --no-electron (-lite), coexists with --with-electro
       ['--disable-warning=ExperimentalWarning', path.join(stagedNoElectron, 'src', 'cli.ts'), 'status'],
       { cwd: stagedNoElectron, env: cleanEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
     ),
-    err => !/未找到桌面运行文件/.test(String((err as any)?.stderr ?? ''))
+    err => !/未找到桌面运行文件|BatonOps Lite 轻量包/.test(String((err as any)?.stderr ?? ''))
   )
 
   // Missing electron.exe fails closed with clear Chinese error
@@ -534,7 +537,7 @@ test('pack-portable supports --no-electron (-lite), coexists with --with-electro
     for (const directory of [extractedRoot, extractedLiteRoot]) {
       checkPublicGuide(directory)
       checkPublicArchitecture(directory)
-      for (const file of ['THIRD_PARTY_NOTICES.md', 'vendor/marked/LICENSE.md']) {
+      for (const file of ['THIRD_PARTY_NOTICES.md', 'vendor/marked/LICENSE.md', '必读-先看我-如何启动.txt', '主控操作规则.md']) {
         assert.deepEqual(readFileSync(path.join(directory, file)), readFileSync(path.join(REPO_ROOT, file)))
       }
     }

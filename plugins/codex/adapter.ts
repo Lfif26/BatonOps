@@ -3,6 +3,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { redactForStorage, redactText, STORED_REDACTED } from '../../src/snapshot-summary.ts'
 import type { Adapter, RunContext } from '../../src/contracts.ts'
 import { cancelled, connect, environment, executable, exhaustedAccountQuota, publicCommand, rpcError } from './process.ts'
 import { getSessionAccess, performSessionAction } from './history.ts'
@@ -129,10 +130,9 @@ async function lease(id: string) {
   return () => new Promise<void>(done => server.close(() => done()))
 }
 
+const shortToken = /\b(?:sk-|gh[pousr]_|github_pat_)[\w.-]+/g
 export function display(value: string) {
-  return value.replace(/\bBearer\s+[^\s"',]+/gi, 'Bearer [redacted]')
-    .replace(/\b(?:sk-|gh[pousr]_|github_pat_)[\w.-]+/g, '[redacted]')
-    .replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[redacted]')
+  return redactText(value).replace(shortToken, '[redacted]')
 }
 
 const input = (text: string) => [{ type: 'text', text, text_elements: [] }]
@@ -252,7 +252,7 @@ export async function runNative(ctx: RunContext, beforeThread?: (rpc: Connection
   aborted.catch(() => {})
   ctx.signal.addEventListener('abort', abort, { once: true })
   function emit(type: Parameters<RunContext['emit']>[0]['type'], message: string, data?: Json) {
-    ctx.emit({ type, message, sessionId, data })
+    ctx.emit({ type, message: redactForStorage(message).replace(shortToken, STORED_REDACTED), sessionId, data })
   }
   function classifyTurnError(value?: Json) {
     const error = rpcError(value, exhaustedAccountQuota(quotaSnapshot))
@@ -360,9 +360,14 @@ export async function runNative(ctx: RunContext, beforeThread?: (rpc: Connection
     }, grace * (attempts + 1))
   }
 
+  let interrupted: (() => void) | undefined
   function receive(packet: Packet) {
     const { id, method } = packet
     const p = packet.params ?? {}
+    if (settled && ctx.signal.aborted) {
+      if (method === 'turn/completed' && p.threadId === sessionId && p.turn?.id === turnId) interrupted?.()
+      return
+    }
     if (method === 'account/rateLimits/updated') {
       // OpenCodex reuses the app server, but its run belongs to the selected DS route rather than the Codex account.
       if (options.accountRateLimits === false) return
@@ -402,7 +407,7 @@ export async function runNative(ctx: RunContext, beforeThread?: (rpc: Connection
             result[q.id] = { answers: [value] }
             if (Object.keys(result).length === p.questions.length) rpc!.write({ id, result: { answers: result } })
           })
-          emit('user_input', display(q.question), { id: key, options: (q.options ?? []).map((o: Json) => display(o.label)) })
+          emit('user_input', q.question, { id: key, options: (q.options ?? []).map((o: Json) => display(o.label)) })
         }
       } else if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
         if (readOnly) {
@@ -416,7 +421,7 @@ export async function runNative(ctx: RunContext, beforeThread?: (rpc: Connection
           if (!decisions.includes(value)) throw new Error('Invalid decision for the current permission mode')
           rpc!.write({ id, result: { decision: value } })
         })
-        emit('approval', display(p.command || p.reason || method), { requestId, decisions })
+        emit('approval', p.command || p.reason || method, { requestId, decisions })
       } else {
         rpc!.write({ id, error: { code: -32601, message: 'Unsupported interactive request' } })
       }
@@ -428,9 +433,8 @@ export async function runNative(ctx: RunContext, beforeThread?: (rpc: Connection
     if (method === 'item/completed' && item?.type === 'agentMessage') {
       invalidateFinal()
       if (typeof item.text !== 'string') return
-      const text = display(item.text)
-      emit(item.phase === 'commentary' ? 'activity' : 'assistant', text)
-      answers.set(item.phase ?? 'unspecified', text)
+      emit(item.phase === 'commentary' ? 'activity' : 'assistant', item.text)
+      answers.set(item.phase ?? 'unspecified', display(item.text))
       if (item.phase === 'final_answer' && item.text) {
         finalCandidate = { raw: item.text, itemId: typeof item.id === 'string' ? item.id : undefined }
         scheduleRead(finalCandidate)
@@ -551,12 +555,16 @@ export async function runNative(ctx: RunContext, beforeThread?: (rpc: Connection
     ctx.signal.removeEventListener('abort', abort)
     try {
       if (rpc && ctx.signal.aborted && turnId) {
-        const interrupt = rpc.request('turn/interrupt', { threadId: sessionId, turnId }).then(() => completion)
-        await Promise.race([interrupt.catch(() => {}), delay(1500, undefined, { ref: false })])
+        // completion is fenced by settled. A matching notification can end
+        // grace early, but only close() can certify process-tree exit.
+        const notified = new Promise<void>(resolve => { interrupted = resolve })
+        const interrupt = rpc.request('turn/interrupt', { threadId: sessionId, turnId }).then(() => notified)
+        await Promise.race([interrupt.catch(() => {}), rpc.ended.catch(() => {}),
+          delay(1500, undefined, { ref: false })])
       }
     } finally {
       try { ctx.bind({}); replies.clear() }
-      finally { try { await rpc?.close() } finally { await release?.() } }
+      finally { try { await rpc?.close(message => emit('activity', message), ctx.signal) } finally { await release?.() } }
     }
   }
 }

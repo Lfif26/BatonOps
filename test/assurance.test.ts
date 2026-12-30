@@ -452,10 +452,16 @@ test('旧版 role_reviews 无需迁移；脱敏后的可选建议持久化在事
   assert.deepEqual(legacyRoleReviewColumns(persisted), columns)
   assert.deepEqual(roleReviewState(persisted, source.id).history, [finished, legacy])
   const event = reviewEventData(persisted, finished.finishedEventSeq)
-  assert.deepEqual(event.suggestions, ['后续补充 v1.1 覆盖', 'token=[已隐藏]',
-    'secret=[已隐藏]', '长'.repeat(4000)])
+  assert.deepEqual(event.suggestions, ['后续补充 v1.1 覆盖', 'token=[[已隐藏]]',
+    'secret=[[已隐藏]]', '长'.repeat(4000)])
   assert.equal(JSON.stringify(event).includes(fakeToken), false)
   assert.equal(JSON.stringify(event).includes(fakeSecret), false)
+  const decoded = persisted.events(0).find(item => item.seq === finished.finishedEventSeq)
+  assert.equal(decoded?.type, 'role.review.finished')
+  assert.deepEqual(decoded?.data.suggestions, ['后续补充 v1.1 覆盖', 'token=[已隐藏]',
+    'secret=[已隐藏]', '长'.repeat(4000)])
+  assert.equal(JSON.stringify(decoded).includes(fakeToken), false)
+  assert.equal(JSON.stringify(decoded).includes(fakeSecret), false)
 })
 
 test('忽略非法可选建议或空项，不改变必填判定与证据规则', () => {

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { redact, type Store } from './store.ts'
+import { decodeStoredText } from './snapshot-summary.ts'
 
 /**
  * 项目总控空闲唤醒。
@@ -418,7 +419,8 @@ export class SupervisorWake {
     if (!seqs.length) return []
     const placeholders = seqs.map(() => '?').join(',')
     return this.store.db.prepare(`SELECT seq,at,type,message,taskId,runId,data
-      FROM events WHERE seq IN (${placeholders}) ORDER BY seq`).all(...seqs) as any[]
+      FROM events WHERE seq IN (${placeholders}) ORDER BY seq`).all(...seqs)
+      .map(row=>({...row,message:decodeStoredText(String(row.message??''))}))
   }
 
   private idleSupervisor(): WakeTarget | null {

@@ -5,7 +5,7 @@ import {mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'no
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
-import {roleReviewPrompt, type RoleReviewDecision} from '../src/assurance.ts'
+import {clipStoredToDisplayLimit, finishRoleReview, normalizeScopeNoteForStorage, roleReviewPrompt, sanitize, sanitizeForStorage, type RoleReviewDecision} from '../src/assurance.ts'
 import type {Adapter, RunContext} from '../src/contracts.ts'
 import {Core} from '../src/core.ts'
 import {git} from '../src/git.ts'
@@ -65,7 +65,7 @@ async function fixture(t: TestContext, run: Adapter['run'], reviewProfile = 'cod
     assert.ok(path.basename(resolved).startsWith('ao-review-convergence-'))
     rmSync(resolved, {recursive: true, force: true, maxRetries: 10, retryDelay: 60})
   })
-  await core.request('policy.save', {autoQualityReview: false})
+  await core.request('policy.save', {autoQualityReview: false, manualAcceptance: true})
   if (reviewProfile === 'opencodex') await core.request('plugins.set', {id: 'opencodex', enabled: true})
   await core.request('module.save', {id: 'docs', enabled: false})
   await core.request('module.save', {id: 'review', enabled: true, profileId: reviewProfile})
@@ -292,6 +292,8 @@ test('F13 旧客户端省略 scopeNote 升级同版本集成授权时沿用审�
   const {reviewId, plan} = await quality(core, task.id, 'legacy-scope-quality', firstScope)
   await finished(core, reviewId)
 
+  // Keep delivery in review first, then allow this explicit integration request.
+  await core.request('policy.save', {manualAcceptance: false})
   const upgrade = {id: task.id, mode: 'integrate', requestId: 'legacy-scope-integrate',
     expectedRevision: core.store.task(task.id).revision}
   const state = await core.request('assurance.request', upgrade)
@@ -306,6 +308,84 @@ test('F13 旧客户端省略 scopeNote 升级同版本集成授权时沿用审�
   for (const scopeNote of ['另一范围', '']) {
     await assert.rejects(core.request('assurance.request', {...upgrade, scopeNote}), /scopeNote 不一致/)
   }
+})
+
+for (const legacy of [false, true]) {
+  test('F13 同版本 quality 升级 integrate 时保留多行脱敏范围 · ' + (legacy ? '旧计划' : '有存储副本'), async t => {
+    const {core} = await fixture(t, async ctx => ctx.profile.role?.id === 'review'
+      ? verdict(ctx, 'changes', blocker, 'upgrade-scope-review') : deliver(ctx))
+    await core.request('module.save', {id: 'git', enabled: true, profileId: 'codex'})
+    const task = await dispatch(core)
+    await finished(core, task.id)
+    const credential = 'fixture upgrade ' + 'value'
+    const label = 'PASS' + 'WORD='
+    const note = [firstScope, label + '"' + credential + '"', '继续复核下一行'].join('\n')
+    const {reviewId, plan} = await quality(core, task.id, 'upgrade-scope-quality', note)
+    await finished(core, reviewId)
+    const scopeKey = 'assurance.planScopeStored.' + task.id
+    const expected = [firstScope, label + '[已隐藏]', '继续复核下一行'].join('\n')
+    assert.equal(plan.scopeNote, expected)
+    const saved = core.store.get(scopeKey)
+    assert.ok(saved)
+    if (legacy) core.store.set(scopeKey, null)
+
+    await core.request('policy.save', {manualAcceptance: false})
+    const state = await core.request('assurance.request', {id: task.id, mode: 'integrate', requestId: 'upgrade-scope-integrate',
+      expectedRevision: core.store.task(task.id).revision})
+    assert.equal(state.plan.integrate, true)
+    assert.ok(state.plan.steps.git)
+    assert.equal(state.plan.revision, plan.revision)
+    assert.equal(state.latest.review.childTaskId, reviewId)
+    assert.equal(state.plan.scopeNote, expected)
+    assert.equal(core.store.get('assurance.plan.' + task.id).scopeNote, expected)
+    assert.equal(core.store.get('assurance.request.upgrade-scope-integrate').scopeNote, expected)
+    const upgradeEventScope = legacy ? firstScope + '\n' + label + '[已隐藏]' : expected
+    assert.deepEqual(events(core, task.id, 'assurance.requested').map(event => event.data.scopeNote), [expected, upgradeEventScope])
+    assert.deepEqual(core.store.get(scopeKey), legacy ? null : saved)
+  })
+}
+
+test('F13 scopeNote 长度按展示字符计算且保留完整脱敏标记和代理对', () => {
+  const label = 'PASS' + 'WORD='
+  const credential = label + ('fixture' + '-value')
+  const prefix = '范围'.repeat(990) + '\n' + label
+  const exact = normalizeScopeNoteForStorage('范围'.repeat(990) + '\n' + credential + ' ' + '😀' + ' '.repeat(5) + '尾')
+  assert.deepEqual(exact, {stored: prefix + '[[已隐藏]] 😀', display: prefix + '[已隐藏] 😀'})
+  assert.equal(clipStoredToDisplayLimit('前 [[已隐藏]] 后', 6), '前')
+  assert.equal(clipStoredToDisplayLimit('前 😀 后', 3), '前')
+})
+
+test('F13 未信任的单括号标记在范围、审查和事件落盘时裁掉凭据尾段', async t => {
+  const label = 'PASS' + 'WORD='
+  const expected = firstScope + '\n' + label + '[已隐藏]'
+  const tail = 'leaked_tail'
+  const legacy = expected + ' ' + tail + '\n后续内容也不可采信'
+  const {core} = await fixture(t, async ctx => {
+    if (ctx.profile.role?.id !== 'review') return deliver(ctx)
+    assert.ok(ctx.prompt.includes(expected))
+    assert.ok(!ctx.prompt.includes(tail))
+    return verdict(ctx, 'changes', legacy, 'legacy-marker-review')
+  })
+  const task = await dispatch(core)
+  await finished(core, task.id)
+  const {reviewId, plan} = await quality(core, task.id, 'legacy-marker-scope', legacy)
+  const run = await finished(core, reviewId)
+  const requested = events(core, task.id, 'assurance.requested').at(-1)
+  const reviewed = events(core, task.id, 'role.review.finished').at(-1)
+  assert.ok(requested && reviewed)
+  const {latest} = await core.request('assurance.state', {id: task.id})
+  assert.equal(plan.scopeNote, expected)
+  assert.equal(requested.data.scopeNote, expected)
+  assert.deepEqual(JSON.parse(run.result.slice('AO_VERDICT '.length)).evidence, [expected])
+  assert.deepEqual(latest.review.evidence, [expected])
+  assert.deepEqual(reviewed.data.evidence, [expected])
+  const persistedEvents = core.store.db.prepare('SELECT data FROM events WHERE seq IN (?, ?)').all(requested.seq, reviewed.seq)
+  const persistedReview = core.store.db.prepare('SELECT evidence,result FROM role_reviews WHERE childRunId=?').get(run.id)
+  const scopeSide = core.store.get('assurance.planScopeStored.' + task.id)
+  const reviewSide = core.store.get('workflow.reviewResultStored.' + run.id)
+  assert.ok(persistedReview && scopeSide && reviewSide)
+  const persisted = [persistedEvents, persistedReview, scopeSide, reviewSide, core.store.get('assurance.request.legacy-marker-scope')]
+  assert.ok(!JSON.stringify(persisted).includes(tail))
 })
 
 test('F13 Basic 授权载荷与 URL 凭据在计划、回执、事件、提示和角色证据中脱敏', async t => {
@@ -368,6 +448,56 @@ test('F13 Basic 授权载荷与 URL 凭据在计划、回执、事件、提示�
   assert.equal(events(core, task.id, 'assurance.requested').at(-1)?.data.scopeNote, outputs.plan.scopeNote)
 })
 
+test('F13 Git 角色保留脱敏后的返工说明，历史角色事件仍裁断单括号尾段', async t => {
+  const label = 'PASS' + 'WORD='
+  const credential = 'fixture' + '-git-credential'
+  const tail = '重新核对集成顺序'
+  const marker = label + '[已隐藏]'
+  const expected = marker + '\n' + tail
+  const {core} = await fixture(t, async ctx => {
+    if (ctx.profile.role?.id === 'review') return verdict(ctx, 'pass', '质量核对通过', 'git-evidence-quality')
+    if (ctx.profile.role?.id === 'git') return verdict(ctx, 'changes', label + credential + '\n' + tail, 'git-evidence')
+    return deliver(ctx)
+  })
+  await core.request('module.save', {id: 'git', enabled: true, profileId: 'codex'})
+  const parent = await dispatch(core)
+  await finished(core, parent.id)
+  await core.request('policy.save', {manualAcceptance: false})
+  const {reviewId, plan} = await quality(core, parent.id, 'git-evidence', undefined, 'integrate')
+  await finished(core, reviewId)
+  const child = await until(() => core.store.tasks().find(task => task.parentId === parent.id && task.kind === 'git'), 'Git 角色')
+  const run = await finished(core, child.id)
+  const result = JSON.parse(run.result.slice('AO_VERDICT '.length))
+  assert.deepEqual(result, {decision: 'changes', revision: plan.revision, evidence: [expected]})
+  const row = core.store.db.prepare('SELECT evidence FROM role_reviews WHERE childRunId=?').get(run.id)
+  assert.deepEqual(JSON.parse(String(row?.evidence)), [expected])
+  const event = events(core, parent.id, 'role.review.finished').find(item => item.data.childRunId === run.id)
+  assert.deepEqual(event?.data.evidence, [expected])
+  const saved = core.store.get('workflow.reviewResultStored.' + run.id)
+  assert.deepEqual(JSON.parse(saved.stored.slice('AO_VERDICT '.length)).evidence, [label + '[[已隐藏]]\n' + tail])
+
+  // Simulate completed legacy Runs that have not yet had their verdict collected.
+  const insertLegacyRun = core.store.db.prepare(`INSERT INTO runs
+    (id,taskId,attemptId,status,profile,sessionId,result,startedAt,updatedAt)
+    SELECT ?,taskId,attemptId,status,profile,sessionId,?,startedAt,updatedAt FROM runs WHERE id=?`)
+  for (const [decision, revision, eventType] of [
+    ['changes', plan.revision, 'role.review.finished'], ['blocked', 'older-revision', 'role.review.blocked']
+  ]) {
+    const childRunId = run.id + '-legacy-' + decision
+    const text = 'AO_VERDICT ' + JSON.stringify({...result, revision})
+    assert.equal(insertLegacyRun.run(childRunId, text, run.id).changes, 1)
+    assert.equal(core.store.get('workflow.reviewResultStored.' + childRunId), null)
+    const received = finishRoleReview(core.store, {childTaskId: child.id, childRunId, text})
+    assert.equal(received.decision, decision)
+    assert.deepEqual(received.evidence, [expected])
+    const historical = events(core, parent.id, eventType).find(item => item.data.childRunId === childRunId)
+    assert.deepEqual(historical?.data.evidence, [marker])
+    assert.ok(historical)
+    const persisted = core.store.db.prepare('SELECT data FROM events WHERE seq=?').get(historical.seq)
+    assert.deepEqual(JSON.parse(String(persisted?.data)).evidence, [label + '[[已隐藏]]'])
+  }
+})
+
 test('B4a 审查落盘前脱敏 JSON 转义 URL 与反引号 Basic 载荷', async t => {
   const urlPassword = 'synthetic-secret'
   const basicPayload = 'dXNlcjpwYXNz'
@@ -375,6 +505,7 @@ test('B4a 审查落盘前脱敏 JSON 转义 URL 与反引号 Basic 载荷', asyn
   const unicodeSlashUrl = '"https:\\u002f\\u002fbob:' + urlPassword + '@example.test\\u002fother"'
   const backtickBasic = '"Basic `' + basicPayload + '`"'
   const codeBasic = '"`Basic ' + basicPayload + '`"'
+  const suggestion = '复核 ' + 'Basic `' + basicPayload + '`\n保留后续建议'
   const body = '正文：Basic `' + basicPayload + '`，以及 `Basic ' + basicPayload + '`'
   let prompt = ''
   let revision = ''
@@ -388,7 +519,8 @@ test('B4a 审查落盘前脱敏 JSON 转义 URL 与反引号 Basic 载荷', asyn
     ctx.emit({type: 'activity', message: '原生回合确认', sessionId: 'escaped-credential-review',
       data: {nativeTurnId: 'turn-' + ++turnSequence}})
     const verdictLine = 'AO_VERDICT {"decision":"changes","revision":' + JSON.stringify(revision) +
-      ',"evidence":[' + [escapedSlashUrl, unicodeSlashUrl, backtickBasic, codeBasic].join(',') + ']}'
+      ',"evidence":[' + [escapedSlashUrl, unicodeSlashUrl, backtickBasic, codeBasic].join(',') +
+      '],"suggestions":' + JSON.stringify([suggestion]) + '}'
     return {text: body + '\n' + verdictLine, sessionId: 'escaped-credential-review'}
   })
   const task = await dispatch(core)
@@ -408,6 +540,9 @@ test('B4a 审查落盘前脱敏 JSON 转义 URL 与反引号 Basic 载荷', asyn
   assert.equal(registered.revision, revision)
   assert.deepEqual(registered.evidence, sanitizedEvidence)
   assert.deepEqual(latest.review.evidence, sanitizedEvidence)
+  const [event] = events(core, task.id, 'role.review.finished')
+  assert.deepEqual(event.data.evidence, sanitizedEvidence)
+  assert.deepEqual(event.data.suggestions, ['复核 Basic `[已隐藏]`\n保留后续建议'])
   const outputs = {'runs.result': reviewRun.result, 'role_reviews.evidence': JSON.stringify(latest.review.evidence)}
   for (const [label, output] of Object.entries(outputs)) {
     for (const credential of [urlPassword, basicPayload, 'alice', 'bob']) {
@@ -615,12 +750,15 @@ test('F12 同父单同配置的 Git 会话不得复用于质量审查，不支�
   await core.request('module.save', {id: 'git', enabled: true, profileId: 'codex'})
   const parent = await dispatch(core)
   const parentRun = await finished(core, parent.id)
+  // Keep bare delivery manual; enable the gate for the explicit Git-role leg only.
+  await core.request('policy.save', {manualAcceptance: false})
   const first = await quality(core, parent.id, 'roles-first', undefined, 'integrate')
   await finished(core, first.reviewId)
   const gitChild = await until(() => core.store.tasks().find(task => task.parentId === parent.id && task.kind === 'git'), 'Git 角色')
   await finished(core, gitChild.id)
   assert.equal(gitCalls.length, 1)
   assert.equal(core.store.task(parent.id).status, 'review')
+  await core.request('policy.save', {manualAcceptance: true})
 
   writeFileSync(path.join(parentRun.cwd, 'feature.txt'), '续聊不可用的配置\n')
   await finished(core, (await quality(core, parent.id, 'dsh-second')).reviewId)
@@ -689,8 +827,12 @@ for (const occupiedAt of ['create', 'start']) {
 }
 
 test('B4a 版本失配记录两侧版本及审查行，失配证据不进入后续阻塞清单', async t => {
-  const stale = 'a'.repeat(40) + '/' + 'b'.repeat(40)
-  const staleEvidence = '上一版旧证据'
+  const label = 'PASS' + 'WORD='
+  const credential = 'fixture' + '-mismatch'
+  const stale = '上一版 ' + label + credential + ' 版本后缀'
+  const staleEvidence = '上一版旧证据\n' + label + credential + '\n证据后缀'
+  const safeRevision = '上一版 ' + label + '[已隐藏] 版本后缀'
+  const safeEvidence = '上一版旧证据\n' + label + '[已隐藏]\n证据后缀'
   const calls: RunContext[] = []
   const {core} = await fixture(t, async ctx => {
     if (ctx.profile.role?.id !== 'review') return deliver(ctx)
@@ -707,11 +849,14 @@ test('B4a 版本失配记录两侧版本及审查行，失配证据不进入后�
   const {latest} = await core.request('assurance.state', {id: parent.id})
   assert.equal(latest.review.decision, 'blocked')
   assert.equal(latest.review.lastError, '审查版本与登记版本不一致')
-  assert.deepEqual(latest.review.evidence, [staleEvidence])
+  assert.deepEqual(latest.review.evidence, [safeEvidence])
   const [event] = events(core, parent.id, 'role.review.blocked')
   assert.equal(event.data.childRunId, run.id)
+  assert.deepEqual(event.data.evidence, [safeEvidence])
+  assert.equal(event.message, latest.review.lastError)
+  assert.equal(event.data.lastError, latest.review.lastError)
   assert.deepEqual(event.data.diagnostic, {
-    parsedRevision: stale, registeredRevision: plan.revision,
+    parsedRevision: safeRevision, registeredRevision: plan.revision,
     roleReviewId: latest.review.id, roleReviewStatus: 'pending'
   })
   assert.equal(events(core, parent.id, 'role.review.finished').length, 0)
@@ -721,7 +866,7 @@ test('B4a 版本失配记录两侧版本及审查行，失配证据不进入后�
   await finished(core, second.reviewId)
   assert.match(calls[1].prompt, /复审轮次：第 2 轮/)
   assert.ok(calls[1].prompt.includes('上轮阻塞清单\n' + latest.review.lastError))
-  assert.ok(!calls[1].prompt.includes(staleEvidence))
+  assert.ok(!calls[1].prompt.includes('上一版旧证据'))
   const state = await core.request('assurance.state', {id: parent.id})
   assert.equal(state.latest.review.decision, 'pass')
 })
@@ -783,7 +928,7 @@ for (const scenario of ['old-turn', 'old-evidence', 'old-turn-changes', 'confirm
 }
 
 test('B4a Tab 分隔的 AO_VERDICT 解码后脱敏转义 URL 凭据', async t => {
-  const secret = '\x74ab-separated-secret'
+  const secret = ['tab', 'separated', 'secret'].join('-')
   const escaped = 'https:\\u002f\\u002falice:' + secret + '@example.test\\u002frepo'
   let revision = ''
   const {core} = await fixture(t, async ctx => {
@@ -823,7 +968,7 @@ test('B4a Tab 分隔的 AO_VERDICT 解码后脱敏转义 URL 凭据', async t =>
 })
 
 test('B4a scopeNote 粘贴 JSON 转义 URL 在计划、回执、事件与提示中脱敏', async t => {
-  const secret = '\x70asted-json-secret'
+  const secret = ['pasted', 'json', 'secret'].join('-')
   const fragments = [
     'https:\\u002f\\u002falice:' + secret + '@example.test\\u002frepo',
     'https\\u003a\\u002f\\u002fbob:' + secret + '@example.test\\u002fother',
@@ -956,4 +1101,34 @@ test('events.wait 默认唤醒 watchdog.attention，且 Windows 审查提示注�
   assert.ok(winPrompt.includes('Promise.allSettled'))
   assert.ok(!linuxPrompt.includes('Promise.allSettled'))
   assert.match(winPrompt.trimEnd().split('\n').at(-1) ?? '', /^AO_VERDICT \{/)
+})
+
+test('R2-P1-06 scopeNote preserves safe suffixes after escaped-space and multiline credentials',async t=>{
+  const {core}=await fixture(t,async ctx=>ctx.profile.role?.id==='review'
+    ? verdict(ctx,'changes',blocker,'passwd-scope-review') : deliver(ctx))
+  const first='ROLE_ONE_CANARY', second='ROLE_TWO_CANARY'
+  const labels=['pass'+'wd','pass'+'word']
+  const inputs=labels.flatMap(key=>[
+    key+'='+first+'\\ '+second+' keep',
+    key+'="'+first+'\n'+second+'" keep',
+  ])
+  const displays=labels.flatMap(key=>Array(2).fill(key+'=[已隐藏] keep'))
+  const expected=displays.join('\n')
+  const stored=expected.replaceAll('[已隐藏]','[[已隐藏]]')
+  for(const [index,input] of inputs.entries()) {
+    assert.equal(sanitize(input),displays[index])
+    assert.equal(sanitizeForStorage(input),displays[index].replace('[已隐藏]','[[已隐藏]]'))
+  }
+  const task=await dispatch(core)
+  await finished(core,task.id)
+  const {reviewId,plan}=await quality(core,task.id,'fresh-passwd-scope',inputs.join('\n'))
+  await finished(core,reviewId)
+  assert.equal(plan.scopeNote,expected)
+  const side=core.store.get('assurance.planScopeStored.'+task.id)
+  assert.equal(side.stored,stored)
+  const requested=events(core,task.id,'assurance.requested').at(-1)
+  assert.ok(requested)
+  assert.equal(requested.data.scopeNote,expected)
+  const row=core.store.db.prepare('SELECT data FROM events WHERE seq=?').get(requested.seq)
+  assert.equal(JSON.parse(String(row?.data)).scopeNote,stored)
 })

@@ -11,9 +11,10 @@ const mapped = new Map(Object.entries({
   succeeded: 'done', completed: 'done', quota_blocked: 'quota', changes_requested: 'rework'
 }))
 const decisions = new Map([
-  ['accept', '允许一次'], ['allowed-once', '允许一次'], ['decline', '拒绝'],
-  ['rejected', '拒绝'], ['cancel', '取消'], ['cancelled', '取消']
+  ['accept', '允许一次'], ['allowed-once', '允许一次'], ['acceptForSession', '本会话允许'],
+  ['decline', '拒绝'], ['rejected', '拒绝'], ['cancel', '取消'], ['cancelled', '取消']
 ])
+const allowDecisions = new Set(['accept', 'allowed-once', 'acceptForSession'])
 const liveStates = new Set(['starting', 'running', 'stopping', 'waiting_user', 'waiting_input'])
 const resumeTasks = new Set(['failed', 'blocked', 'review', 'cancelled', 'paused'])
 const resumeRuns = new Set(['lost', 'failed', 'succeeded', 'quota_blocked'])
@@ -29,9 +30,10 @@ export function textValue(value, fallback = unknown) {
   if (!hasText(value)) return fallback
   return value
     .replace(/(:\/\/)[^\s/\\?#<>"']+@/g, '$1[已隐藏]@')
-    .replace(/(\b(?:proxy-authorization|authorization|x-api-key|set-cookie|cookie)\s*:\s*)[^\r\n]+/gi, '$1[已隐藏]')
-    .replace(/(\b(?:Bearer|Basic)\s+)[^\s"',;]+/gi, '$1[已隐藏]')
-    .replace(/(\b[\w-]*(?:token|password|secret|credential|api[_-]?key)\b\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[已隐藏]')
+    .replace(/(\b(?:proxy-authorization|authorization|x-api-key|set-cookie|cookie)[ \t]*:[ \t]*)[^\r\n]+/gi, '$1[已隐藏]')
+    .replace(/(\b(?:Bearer|Basic)[ \t]+)[^\s"',;]+/gi, '$1[已隐藏]')
+    // Preserve a complete redaction marker and its legal separator, not a marker-prefixed raw value.
+    .replace(/(\b[\w-]*(?:token|password|secret|credential|api[_-]?key)\b\s*[=:]\s*)(?!\s|\[(?:已隐藏|redacted)\](?=$|[\s,.;:!?&|<>()\x60\]}\u3001\u3002\uFF01\uFF1F\uFF1B\uFF1A\uFF0C\uFF08\uFF09\u3010\u3011]))(?:"(?:[^"\\]|\\[\s\S])*(?:"|$)|'(?:[^'\\]|\\[\s\S])*(?:'|$)|[^\s,;]+)/gi, '$1[已隐藏]')
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gi, '[已隐藏]')
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{15,}|github_pat_[\w]{15,})\b/gi, '[已隐藏]')
 }
@@ -111,12 +113,15 @@ export function pendingFor(runs, events, summarized = []) {
   return pending
 }
 const requestLabel = kind => ({approval:'审批', user_input:'普通提问'})[kind] ?? '请求类型未知'
-const allowed = (request, value) => {
-  if (request.run.live !== true || request.req.answerable === false || !hasText(value)) return false
+const allowed = (request, value, projectPermissionMode, cancel = false) => {
+  if (request.run.live !== true || request.req.answerable === false) return false
+  if (cancel) return request.kind === 'user_input' && request.req.hasStagedApproval === true
+  if (!hasText(value)) return false
   const choices = rows(request.req.decisions).length ? rows(request.req.decisions) : rows(request.req.options)
   if (request.kind === 'approval') {
+    const isReadOnly = projectPermissionMode === 'read-only' || request.run.profile?.permissionMode === 'read-only'
     return choices.includes(value) && decisions.has(value) &&
-      !(request.run.profile?.permissionMode === 'read-only' && ['accept', 'allowed-once'].includes(value))
+      !(isReadOnly && allowDecisions.has(value))
   }
   return request.kind === 'user_input' && (!choices.length || choices.includes(value))
 }
@@ -129,7 +134,8 @@ const requestData = item => {
   return [item.key, payload, item.run.live, item.run.status, item.run.sessionId, item.run.nativeTurnId,
     item.run.profile?.permissionMode]
 }
-const requestStamp = item => canonical([requestData(item), item.question, item.kind])
+const requestStamp = (item, projectPermissionMode) =>
+  canonical([requestData(item), item.question, item.kind, projectPermissionMode ?? null])
 function taskRequests(detail, id, events) {
   if (detail?.task?.id !== id || !Array.isArray(detail.runs)) return []
   return pendingFor(detail.runs.filter(run => run?.taskId === id), events, rows(detail.pendingRequests))
@@ -296,7 +302,19 @@ export function createTaskDetailDrawer({container, call, onAction, onClose, stat
     return requests
   }
 
-  function render(detail, watchdog, requests, stamp, id, source) {
+  async function readProjectPermission(detail, requests) {
+    if (hasText(detail?.project?.permissionMode)) return detail.project.permissionMode
+    if (!requests.some(item => item.kind === 'approval')) return undefined
+    try {
+      const summary = await call('snapshot.summary', {recentEventLimit:1, previewLimit:64})
+      return hasText(summary?.project?.permissionMode) ? summary.project.permissionMode : undefined
+    } catch {
+      // Fail closed for allow decisions if project permission cannot be verified.
+      return 'read-only'
+    }
+  }
+
+  function render(detail, watchdog, requests, projectPermissionMode, stamp, id, source) {
     const task = detail.task
     const runs = rows(detail.runs).filter(run => run?.taskId === id && hasText(run.id))
     const latest = runs[0], active = runs.filter(run => run.live === true)
@@ -329,22 +347,27 @@ export function createTaskDetailDrawer({container, call, onAction, onClose, stat
         ['路径', 'path'], ['原因', 'reason']].flatMap(([label, key]) =>
         hasText(preview[key] ?? request.req[key]) ? [[label, preview[key] ?? request.req[key]]] : [])])
       const choices = rows(request.req.decisions).length ? rows(request.req.decisions) : rows(request.req.options)
-      const answer = value => perform(async () => {
+      const notes = preview.preview ?? request.req.preview
+      if (hasText(notes)) card.append(node(doc, 'pre', 'ao-text-meta', textValue(notes)))
+      const answer = (value, cancel = false) => perform(async () => {
         const fresh = await call('snapshot.taskDetail', {id})
         if (!valid(stamp, id)) return
         const verified = await readPendingRequests(fresh, stamp, id)
         if (!valid(stamp, id)) return
+        const freshProjectPermission = await readProjectPermission(fresh, verified)
+        if (!valid(stamp, id)) return
         const current = verified.find(row => row.key === request.key)
-        if (!current || requestStamp(current) !== requestStamp(request) || !allowed(current, value)) {
+        if (!current || requestStamp(current, freshProjectPermission) !== requestStamp(request, projectPermissionMode) ||
+            !allowed(current, value, freshProjectPermission, cancel)) {
           throw Error('这条请求已变化或失效，请重新打开工单核对。')
         }
-        return write('run.answer', {id: current.run.id, requestId: current.id, value})
+        return write('run.answer', {id: current.run.id, requestId: current.id, ...(cancel ? {cancel:true} : {value})})
       })
       if (request.kind === 'approval') {
         for (const choice of choices) {
           if (!decisions.has(choice)) continue
           const button = control(doc, decisions.get(choice), () => answer(choice))
-          button.disabled = !allowed(request, choice)
+          button.disabled = !allowed(request, choice, projectPermissionMode)
           card.append(button)
         }
       } else if (request.kind === 'user_input') {
@@ -362,6 +385,11 @@ export function createTaskDetailDrawer({container, call, onAction, onClose, stat
         const answerButton = control(doc, '发送回答', () => answer(input.value.trim()))
         answerButton.disabled = request.run.live !== true || request.req.answerable === false
         card.append(answerButton)
+        if (request.req.hasStagedApproval === true) {
+          const cancel = control(doc, '取消整批提问', () => answer(undefined, true))
+          cancel.disabled = !allowed(request, undefined, projectPermissionMode, true)
+          card.append(cancel)
+        }
       }
       blocked.append(card)
     }
@@ -480,7 +508,9 @@ export function createTaskDetailDrawer({container, call, onAction, onClose, stat
       if (detail?.task?.id !== id || !Array.isArray(detail.runs)) throw Error('未找到工单完整详情，或已不属于当前项目。')
       const requests = await readPendingRequests(detail, stamp, id)
       if (!valid(stamp, id)) return
-      render(detail, watchdog, requests, stamp, id, source)
+      const projectPermissionMode = await readProjectPermission(detail, requests)
+      if (!valid(stamp, id)) return
+      render(detail, watchdog, requests, projectPermissionMode, stamp, id, source)
     } catch (error) {
       if (!valid(stamp, id)) return
       failure = {id, source}

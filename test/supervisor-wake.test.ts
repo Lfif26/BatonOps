@@ -505,10 +505,13 @@ test('真实 Core 用可计数执行器证明空闲总控唤醒及排除项', as
     if (ctx.prompt.includes('配额阻塞')) throw Object.assign(Error('quota'), {code: 'QUOTA'})
     return {text: supervisor ? '项目总控空闲' : '完成 ' + slot, sessionId}
   }))
+  const wake = (core as unknown as {supervisorWake: SupervisorWake}).supervisorWake
   t.after(async () => {
+    wake.dispose()
     await stopCoreAndRemove(core, root)
   })
   const supervisorRuns = () => counts.filter(item => item === 'supervisor').length
+  await core.request('policy.save', {manualAcceptance: true})
 
   // 3 个 Worker 需同时占用执行名额才能进入同一批；第 4 个名额留给空闲总控恢复。
   await core.request('project.settings', {concurrency: 4})
@@ -517,8 +520,6 @@ test('真实 Core 用可计数执行器证明空闲总控唤醒及排除项', as
   const supervisorTaskId = started.current.taskId
   await waitFor(() => core.store.task(supervisorTaskId).status === 'review', '总控没有进入空闲待验收')
   const firstRun = core.store.latest(supervisorTaskId)
-  const wake = (core as unknown as {supervisorWake: SupervisorWake}).supervisorWake
-  t.after(() => wake.dispose())
   assert.equal(supervisorRuns(), 1)
 
   const quiet = await create(core, '默认关闭事件')

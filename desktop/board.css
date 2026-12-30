@@ -29,3 +29,13 @@ dialog{color:var(--ink);border:1px solid #cbd8d0;padding:0;border-radius:9px;wid
 .approval-result.changed{background:#fff0c9;color:#65430e}.approval-results{display:grid;gap:8px}
 .approval-result-row{padding:8px 10px;border:1px solid var(--line);border-radius:5px}.approval-result-row .approval-result{margin-top:6px}
 
+
+#dialog > form > .panel-head { color: var(--ao-text-primary); background: var(--ao-bg-surface-2); }
+#dialog .worktree-cleanup { overflow-wrap: anywhere; }
+#dialog .worktree-cleanup label { display: block; }
+#dialog :is(.worktree-cleanup, .worktree-inventory) { color: var(--ao-text-primary); background: var(--ao-bg-surface-1); }
+#dialog > form > .panel-head button, #dialog .worktree-cleanup button, #dialog-actions button:not(.primary):not(.danger) {
+  color: var(--ao-text-primary); background: var(--ao-bg-surface-2);
+}
+#dialog .worktree-inventory { --muted: var(--ao-text-secondary); }
+#dialog .worktree-inventory :is(.plugin,.worktree-group) { color: var(--ao-text-primary); background: var(--ao-bg-surface-1); }

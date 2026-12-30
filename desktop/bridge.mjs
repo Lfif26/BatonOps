@@ -1,4 +1,5 @@
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { inspectProjectGit, resolveProjectRoot } from '../src/transport.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, lstatSync, readdirSync, realpathSync } from 'node:fs'
@@ -12,17 +13,21 @@ export function projectPath(argv, cwd) {
 
 const commands = new Map(Object.entries({
   snapshot: [], 'plugins.refresh': [], 'plugins.set': ['id','enabled'], 'shutdown.cancel': [],
-  'task.create': ['title', 'prompt', 'acceptance', 'profileId'],
+  'task.create': ['title', 'prompt', 'acceptance', 'profileId', 'manualAcceptance', 'mergeHold', 'reason', 'requestId'],
   'task.dispatch': ['id', 'profileId', 'expectedRevision', 'expectedRunId'], 'task.cancel': ['id', 'expectedRunId', 'expectedRevision'], 'task.review': ['id', 'expectedRunId', 'expectedRevision', 'requestId', 'operationContract'],
   'task.changes': ['id', 'message', 'expectedRunId', 'expectedRevision'], 'task.steer': ['id', 'text', 'expectedRunId', 'expectedRevision'],
   'task.resume': ['id', 'fromRunId', 'text', 'expectedRunId', 'expectedRevision'],
-  'task.accept': ['id', 'summary', 'revision', 'expectedRunId', 'expectedRevision', 'requestId', 'operationContract'],
+  'task.accept': ['id', 'summary', 'revision', 'expectedRunId', 'expectedRevision', 'requestId', 'operationContract', 'approval'],
   'run.history': ['id'], 'run.historyAction': ['id','action'], 'run.sync':['id'],
   'run.followNative':['id','expectedRevision'],
   'project.settings': ['defaultProfileId','concurrency','permissionMode'],
   'run.answer': ['id', 'requestId', 'value'],
   'project.bind': ['threadId', 'harness', 'expectedBindingRevision', 'expectedControlRevision', 'requestId']
 }))
+
+function hexWitness(value, min, max = min) {
+  return typeof value === 'string' && value.length >= min && value.length <= max && !/[^a-f0-9]/i.test(value)
+}
 
 export function checkedCommand(method, params = {}) {
   if (isViewRead(method)) return projectCommand(method,params)
@@ -32,10 +37,35 @@ export function checkedCommand(method, params = {}) {
   }
   const fields = commands.get(method)
   if (!fields || !params || Array.isArray(params) || typeof params !== 'object') throw Error('无效操作')
+  if (method === 'task.create' && Object.hasOwn(params,'deliveryMode')) throw Error('桌面端暂不支持直接指定 deliveryMode')
   const out = {}
   for (const key of fields) {
+    if (method === 'run.answer' && key === 'value' && Object.hasOwn(params,'cancel')) {
+      if (typeof params.cancel !== 'boolean') throw Error('取消参数无效')
+      if (params.cancel) { out.cancel = true; continue }
+    }
+    if (method === 'task.accept' && key === 'approval') {
+      if (!Object.hasOwn(params,key)) continue
+      const value = params[key]
+      if (!hexWitness(value,64)) throw Error('请填写有效的 approval')
+      out[key] = value
+      continue
+    }
     const v = params[key]
     if (method === 'task.create' && key==='profileId' && v == null) continue
+    if (method === 'task.create' && key==='requestId') {
+      if (Object.hasOwn(params,key)) out[key]=checkedOperationId(v)
+      continue
+    }
+    if (method === 'task.create' && ['manualAcceptance','mergeHold','reason'].includes(key)) {
+      if (!Object.hasOwn(params,key)) continue
+      if (key === 'reason') {
+        if (out.mergeHold !== true || typeof v !== 'string' || !v.trim() || v.length > 500 ||
+          /[\x00-\x1f\x7f-\x9f]/.test(v)) throw Error('请填写有效的暂缓合入原因')
+      } else if (typeof v !== 'boolean') throw Error('请填写有效的 ' + key)
+      out[key] = v
+      continue
+    }
     if (method === 'task.dispatch' && ['profileId', 'expectedRevision'].includes(key) && v == null) continue
     if (method === 'task.resume' && key === 'text' && (v == null || (typeof v === 'string' && !v.trim()))) continue
     if ((method.startsWith('task.') && ['expectedRevision','expectedRunId'].includes(key)) ||
@@ -77,28 +107,95 @@ export function nativeThread(link, sessionId, adapter) {
 
 // Only explicit response fields cross into the page. Drop structured credentials and
 // mask common credential forms in free-form worker output and review text.
-export function cleanText(s) {
-  return s.replace(/(:\/\/)[^\s/\\?#<>"\x60]+@/g, '$1[已隐藏]@')
+export function cleanText(s, cropped = false) {
+  // A previous redactor may have consumed the opening quote but not the rest.
+  // Only an explicitly clipped view can be missing the closing quote as well.
+  const repaired = /\[(?:已隐藏|redacted)\]/i.test(s)
+    ? s.replace(/((?<![\w.-])["']?[\w.-]*(?:api[_-]?key|token|password|secret|credential|private[_-]?key)["']?[ \t]*[:=][ \t]*)\[(?:已隐藏|redacted)\][ \t,]+(?=[^ \t\r\n,"'])(?:[^"'\r\n\\]|\\[^\r\n])+(?:(["'])(?=$|[\s,.;:!?&)\]}\u3001\u3002\uFF01\uFF1F\uFF1B\uFF1A\uFF0C\uFF09\u3011])|$)/gi,
+      (match,prefix,closingQuote) => closingQuote || cropped ? prefix+'[已隐藏]' : match)
+    : s
+  return repaired.replace(/(:\/\/)[^\s/\\?#<>"\x60]+@/g, '$1[已隐藏]@')
     .replace(/((?<![\w-])(?:proxy-authorization|authorization|set-cookie|cookie|x-api-key)[ \t]*:[ \t]*)(?!\s|\[已隐藏\])[^\r\n]+/gi, '$1[已隐藏]')
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|$)/gi, '[已隐藏]')
     .replace(/(\bBearer\s+)[^\s"',]+/gi, '$1[已隐藏]')
-    .replace(/(["']?(?:[\w.-]*(?:api[_-]?key|token|password|secret|credential|private[_-]?key))["']?\s*[:=]\s*)(?!\s|\[已隐藏\])(?:"(?:[^"\\]|\\[\s\S])*(?:"|$)|'(?:[^'\\]|\\[\s\S])*(?:'|$)|[^\s,;&}\]]+)/gi, '$1[已隐藏]')
+    // A marker joined directly to a raw value must not trigger the already-redacted exception.
+    .replace(/((?<![\w.-])["']?(?:[\w.-]*(?:api[_-]?key|token|password|secret|credential|private[_-]?key))["']?\s*[:=]\s*)(?!\s|\[(?:已隐藏|redacted)\](?=$|[\s,.;:!?&|<>()\x60\]}\u3001\u3002\uFF01\uFF1F\uFF1B\uFF1A\uFF0C\uFF08\uFF09\u3010\u3011]))(?:"(?:[^"\\]|\\[\s\S])*(?:"|$)|'(?:[^'\\]|\\[\s\S])*(?:'|$)|\[(?:已隐藏|redacted)\][^\s,;]+|[^\s,;&}\]]+)/gi, '$1[已隐藏]')
     .replace(/((?:^|\s)--(?:api[-_]?key|[\w-]*token|password|[\w-]*secret)(?:=|\s+))(?!\s|\[已隐藏\])(?:"[^"]*"|'[^']*'|[^\s,;&}]+)/gi, '$1[已隐藏]')
     .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{15,}|github_pat_[\w]{15,})/g, '[已隐藏]')
 }
-function clean(value) {
-  if (typeof value === 'string') return cleanText(value)
-  if (Array.isArray(value)) return value.map(clean)
+function clippedTextField(row,key,value) {
+  if (typeof value !== 'string') return false
+  const metadata = key.endsWith('Preview') ? key.slice(0,-7)+'Length' : key+'Length'
+  const length = row[metadata]
+  return (Number.isSafeInteger(length) && length > value.length) ||
+    ((key === 'message' || key === 'messagePreview' || key === 'command') && (row.truncated === true || row.identityOmitted === true))
+}
+function clean(value, cropped = false) {
+  if (typeof value === 'string') return cleanText(value,cropped)
+  if (Array.isArray(value)) return value.map(item=>clean(item))
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
     .filter(([key]) => !['__proto__','constructor','prototype'].includes(key) && cleanText(key) === key &&
       !/secret|credential|password|api.?key|authorization|cookie|privatekey|(?:access|refresh|auth|bearer|session)token|token$/.test(key.toLowerCase().replace(/[^a-z0-9]/g,'')))
-    .map(([k,v]) => [k, clean(v)]))
+    .map(([k,v]) => [k, clean(v,clippedTextField(value,k,v))]))
   return value
 }
 function pick(obj, keys) {
-  return Object.fromEntries(keys.split(' ').filter(k => obj?.[k] !== undefined).map(k => [k, clean(obj[k])]))
+  return Object.fromEntries(keys.split(' ').filter(k => obj?.[k] !== undefined).map(k => [k, clean(obj[k],clippedTextField(obj,k,obj[k]))]))
 }
-export function viewSnapshot(raw) {
+const displayedMilestoneOwnership = new Set(['managed','readonly_display','copy_to_managed','managed_sections'])
+const hiddenMilestoneOwnership = new Set(['absent','recovery_required','external_unapproved','reference_only'])
+const unknownMilestoneOwnership = () => ({ownership:{status:'unknown',
+  message:'当前服务未提供计划归属核验，已隐藏计划正文；请关闭旧服务并升级后重试'}})
+function projectMilestoneField(raw) {
+  return raw && Object.hasOwn(raw,'milestones') ? {...raw,milestones:viewMilestones(raw.milestones)} : raw
+}
+function viewMilestones(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Object.hasOwn(raw,'ownership'))
+    return unknownMilestoneOwnership()
+  const fields = 'path stages groups currentId counts updatedAt'
+  const supplied = raw.ownership
+  const ownership = {}
+  if (supplied && typeof supplied === 'object' && !Array.isArray(supplied) && Object.hasOwn(supplied,'status')) {
+    const status = supplied.status
+    if (displayedMilestoneOwnership.has(status) || hiddenMilestoneOwnership.has(status)) {
+      ownership.status = status
+      const message = Object.hasOwn(supplied,'message') ? supplied.message : undefined
+      if (typeof message === 'string' && message.length <= 2048 &&
+        !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/.test(message) && message.trim()) {
+        ownership.message = cleanText(message)
+      }
+    }
+  }
+  // Never inspect plan fields until the service has supplied recognized ownership.
+  if (!ownership.status) return unknownMilestoneOwnership()
+  return displayedMilestoneOwnership.has(ownership.status) && Array.isArray(raw.stages)
+    ? {...pick(raw,fields),ownership} : {ownership}
+}
+
+export function externalSupervisorTarget(last) {
+  if (!['codex','opencodex'].includes(last?.harness)) return null
+  const url = nativeThread(last.link,last.threadId,last.harness)
+  return url && cleanText(url) === url ? {kind:'url',url,sessionId:last.threadId} : null
+}
+
+function viewSupervisorMeta(input) {
+  const meta = {}
+  if (input && Object.hasOwn(input,'lastExternalSupervisor')) {
+    const last = input.lastExternalSupervisor
+    meta.lastExternalSupervisor = last && typeof last === 'object' ? {
+      ...pick(last,'harness threadId updatedAt'),
+      link:externalSupervisorTarget(last)?.url ?? null
+    } : null
+  }
+  if (input && Object.hasOwn(input,'concurrentNotice')) {
+    const notice = input.concurrentNotice
+    meta.concurrentNotice = notice && typeof notice === 'object'
+      ? pick(notice,'active at windowMs expiresAt harness previousThreadId currentThreadId message') : null
+  }
+  return meta
+}
+
+export function viewSnapshot(raw, {appDir} = {}) {
   if (!raw?.project || !Array.isArray(raw.tasks)) throw Error('核心返回的项目快照无效')
   const rows = (name, fields) => (raw[name] ?? []).map(x => pick(x, fields))
   function runLink(run) {
@@ -114,13 +211,15 @@ export function viewSnapshot(raw) {
       ? {threadId:cleanText(binding),revision:0} : cleanText(binding)) :
     binding ? pick(binding, 'threadId harness boundAt revision taskId runId source') : null
   if (supervisor && typeof supervisor === 'object') {
+    Object.assign(supervisor,viewSupervisorMeta(binding))
     const target = boundSupervisorTarget(raw)
-    supervisor.nativeLink = target?.kind === 'url' ? cleanText(target.url) : null
+    supervisor.nativeLink = target?.kind === 'url' && cleanText(target.url) === target.url ? target.url : null
     supervisor.canOpen = !!target
   }
   return {
-    project: {...pick(raw.project, 'name path serviceVersion draining pendingDrain permissionMode concurrency defaultProfileId drainDeadline drainTimedOut policy supervisorWake supervisorControlRevision'), supervisor,supervisorConflict:clean(supervisorConflict)},
-    milestones:raw.milestones?pick(raw.milestones,'path stages groups currentId counts updatedAt'):null,
+    ...(raw.supervisor ? {supervisor:viewSupervisorMeta(raw.supervisor)} : {}),
+    project: {...(appDir ? {appDir:cleanText(appDir)} : {}),...pick(raw.project, 'name path serviceVersion draining pendingDrain permissionMode concurrency defaultProfileId drainDeadline drainTimedOut policy supervisorWake supervisorControlRevision'), supervisor,supervisorConflict:clean(supervisorConflict)},
+    milestones:viewMilestones(raw.milestones),
     lastAcceptance:raw.lastAcceptance?{...pick(raw.lastAcceptance,'at type taskId kind decision roleId'),
       ...(raw.lastAcceptance.historicalOnly===true?{historicalOnly:true}:{})}:null,
     tasks: rows('tasks', 'id title prompt acceptance status profileId dependencies updatedAt revision priority parentId workflow kind sourceTaskId followRunId handoff cost'),
@@ -131,7 +230,7 @@ export function viewSnapshot(raw) {
       nativeLink: runLink(r),
       profile: r.profile ? pick(r.profile, 'id name adapter model effort permissionMode approvalsReviewer isolation revision role roleId timeoutMs maxConcurrency workdir') : null
     })),
-    events: (raw.events ?? []).map(e => ({...pick(e, 'seq taskId runId type message at'), data: {...viewRequest(e.data),
+    events: (raw.events ?? []).map(e => ({...pick(e, 'seq taskId runId type message messagePreview messageLength truncated identityOmitted at'), data: {...viewRequest(e.data),
       ...(e.type==='task.accepted'&&e.data?.historicalOnly===true?{historicalOnly:true}:{}),...pick(e.data,
       'resolvedRequestId nativeTeamTask nativeTeamMode inputTokens outputTokens totalTokens cachedInputTokens reasoningOutputTokens amount cost currency remaining resetAt source plugin code')}})),
     profiles: rows('profiles', 'id name adapter model effort permissionMode approvalsReviewer isolation roleId workdir revision'),
@@ -147,7 +246,7 @@ export function viewSnapshot(raw) {
 }
 
 export function boundSupervisorTarget(snapshot) {
-  if (snapshot?.project?.supervisorConflict ?? snapshot?.project?.supervisorMigrationConflict) return null
+  if (snapshot?.project?.supervisorConflict || snapshot?.project?.supervisorMigrationConflict) return null
   const binding = snapshot?.project?.supervisor
   const sessionId = typeof binding === 'string' ? binding : binding?.threadId
   if (typeof sessionId !== 'string' || !sessionId.trim()) return null
@@ -186,27 +285,55 @@ function supervisorStateView(result) {
   return view
 }
 
-export function viewCommand(method, result, {desktopVersion} = {}) {
+export function viewCommand(method, result, {desktopVersion,appDir} = {}) {
   if (method === 'snapshot') {
-    const view = viewSnapshot(result)
+    const view = viewSnapshot(result,{appDir})
     if (desktopVersion) view.project.desktopVersion = desktopVersion
     return view
   }
+  if(method==='worktree.cleanup.plan' || method==='worktree.cleanup.execute') return clean(result)
   if(method==='operation.status') return clean(pick(result,'requestId method taskId state reason'))
+  if (method === 'milestones.state') return viewMilestones(result)
   if (isViewRead(method)) {
-    const view = clean(result)
+    let scoped = result
+    if (method === 'snapshot.summary') scoped = projectMilestoneField(result)
+    else if (method === 'snapshot.delta' && result) {
+      scoped = {...result,
+        ...(Object.hasOwn(result,'summary') ? {summary:projectMilestoneField(result.summary)} : {}),
+        ...(Object.hasOwn(result,'meta') ? {meta:projectMilestoneField(result.meta)} : {})}
+    }
+    const view = clean(scoped)
     // Narrow reads preserve the original envelope, not the full snapshot whitelist.
     for (const acceptance of [view?.lastAcceptance, view?.meta?.lastAcceptance, view?.summary?.lastAcceptance]) {
       if (acceptance && typeof acceptance === 'object' && acceptance.historicalOnly !== true) delete acceptance.historicalOnly
     }
     const project = method === 'snapshot.summary' ? view?.project :
       method === 'snapshot.delta' ? (view?.summary?.project ?? view?.meta?.project) : undefined
+    const summaries = method === 'snapshot.summary' ? [[view,result]] :
+      method === 'snapshot.delta' ? [[view?.summary,result?.summary],[view?.meta,result?.meta]] : []
+    for (const [item,raw] of summaries) {
+      if (item?.project && appDir) item.project.appDir = cleanText(appDir)
+      if (item?.supervisor && typeof item.supervisor === 'object')
+        Object.assign(item.supervisor,viewSupervisorMeta(raw.supervisor))
+      if (item?.project?.supervisor && typeof item.project.supervisor === 'object') {
+        Object.assign(item.project.supervisor,viewSupervisorMeta(raw.project.supervisor))
+        const target = boundSupervisorTarget(raw)
+        item.project.supervisor.nativeLink = target?.kind === 'url' && cleanText(target.url) === target.url ? target.url : null
+      }
+    }
     if (desktopVersion && project) project.desktopVersion = desktopVersion
     return view
   }
-  if (method === 'task.review') return result?.stale===true?{stale:true}:
-    {diff:cleanText(String(result?.diff ?? '')), revision:result?.revision,runId:result?.runId,
-      taskRevision:result?.taskRevision,...(result?.truncated===true?{truncated:true}:{})}
+  if (method === 'task.create') return pick(result,'id')
+  if (method === 'task.review') {
+    if (result?.stale === true) return {stale:true}
+    const {targetBranch,targetHead,approval} = result ?? {}
+    return {diff:cleanText(String(result?.diff ?? '')), revision:result?.revision,runId:result?.runId,
+      taskRevision:result?.taskRevision,...(result?.truncated===true?{truncated:true}:{}),
+      ...(typeof targetBranch === 'string' ? {targetBranch:cleanText(targetBranch)} : {}),
+      ...(hexWitness(targetHead,40,64) ? {targetHead} : {}),
+      ...(hexWitness(approval,64) ? {approval} : {})}
+  }
   if (method === 'supervisor.state') return supervisorStateView(result)
   if (outcomeCommands.has(method) && (method.startsWith('supervisor.') ||
       result?.stale === true || result?.busy === true || result?.replay === true || typeof result?.applied === 'boolean')) {
@@ -220,7 +347,14 @@ export function viewCommand(method, result, {desktopVersion} = {}) {
 }
 function viewRequest(req) {
   const fields = 'tool command path reason cwd preview'
+  const optionDetails = Array.isArray(req?.optionDetails)
+    ? req.optionDetails
+        .filter(opt => opt && typeof opt === 'object')
+        .map(opt => pick(opt, 'optionId name kind'))
+    : undefined
   return {...pick(req, 'id requestId question options decisions answerable expired ' + fields),
+    ...(req?.hasStagedApproval === true ? {hasStagedApproval:true} : {}),
+    ...(optionDetails ? {optionDetails} : {}),
     ...(req?.request ? {request:pick(req.request,fields)} : {})}
 }
 export function projectClient(project, loadTransport) {
@@ -838,4 +972,187 @@ export function preferredSupervisor(result, config) {
   const preferred = result.profiles.find(p=>p.id===preference.profileId && p.available!==false)
   if (!preferred) return result
   return {...result,profiles:[preferred,...result.profiles.filter(p=>p!==preferred)]}
+}
+
+// Strictly read-only CLI three-state auth probe. Never reads or echoes file
+// contents/env values, never writes user config directories, never auto-installs.
+const cliAuthSpecs = [
+  {
+    id: 'codex',
+    title: 'Codex',
+    bins: ['codex'],
+    loginCommand: 'codex login',
+    credFiles: home => [join(home, '.codex', 'auth.json'), join(home, '.codex', 'credentials.json')],
+    envVars: ['OPENAI_API_KEY', 'CODEX_API_KEY'],
+    trustPluginAvailable: false,
+  },
+  {
+    id: 'dsh',
+    title: 'DSH',
+    bins: ['dsh'],
+    loginCommand: 'dsh login',
+    credFiles: home => [join(home, '.dsh', 'auth.json'), join(home, '.dsh', 'credentials.json'), join(home, '.dsh', 'config.json')],
+    envVars: ['DEEPSEEK_API_KEY'],
+    trustPluginAvailable: true,
+  },
+  {
+    id: 'acp',
+    title: 'Antigravity',
+    bins: ['agy', 'antigravity'],
+    loginCommand: 'agy --login',
+    credFiles: home => [
+      join(home, '.gemini', 'antigravity', 'oauth_creds.json'),
+      join(home, '.gemini', 'antigravity', 'credentials.json'),
+      join(home, '.gemini', 'antigravity-batonops', 'oauth_creds.json'),
+      join(home, '.gemini', 'antigravity-batonops', 'credentials.json'),
+      join(home, '.gemini', 'oauth_creds.json'),
+      join(home, '.gemini', 'google_accounts.json'),
+    ],
+    envVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+    trustPluginAvailable: false,
+  },
+  {
+    id: 'claude',
+    title: 'Claude',
+    bins: ['claude'],
+    loginCommand: 'claude login',
+    credFiles: home => [
+      join(home, '.claude', '.credentials.json'),
+      join(home, '.claude', 'credentials.json'),
+      join(home, '.claude.json'),
+    ],
+    envVars: ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'],
+    trustPluginAvailable: false,
+  },
+  {
+    id: 'gemini',
+    title: 'Gemini',
+    bins: ['gemini'],
+    loginCommand: 'gemini auth login',
+    credFiles: home => [
+      join(home, '.gemini', 'oauth_creds.json'),
+      join(home, '.gemini', 'google_accounts.json'),
+    ],
+    envVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+    trustPluginAvailable: false,
+  },
+]
+
+function cliPathDirs(env, platform) {
+  const sep = platform === 'win32' ? ';' : ':'
+  const raw = platform === 'win32'
+    ? (env?.PATH ?? env?.Path ?? env?.path ?? '')
+    : (env?.PATH ?? '')
+  if (typeof raw !== 'string' || !raw) return []
+  return raw.split(sep).map(part => part.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean).slice(0, 128)
+}
+
+function cliPathExts(env, platform) {
+  if (platform !== 'win32') return ['']
+  const raw = env?.PATHEXT ?? env?.PathExt ?? '.COM;.EXE;.BAT;.CMD'
+  const list = typeof raw === 'string'
+    ? raw.split(';').map(ext => ext.trim()).filter(Boolean)
+    : ['.COM', '.EXE', '.BAT', '.CMD']
+  return ['', ...new Set(list.map(ext => ext.toLowerCase()))]
+}
+
+async function hasNonEmptyFileReadOnly(filePath, statFn) {
+  if (typeof filePath !== 'string' || !filePath) return false
+  try {
+    const info = await statFn(filePath)
+    return Boolean(info && typeof info.isFile === 'function' && info.isFile() && Number(info.size) > 0)
+  } catch {
+    return false
+  }
+}
+
+async function hasBinaryOnPathReadOnly(bins, dirs, exts, platform, statFn) {
+  if (!bins.length || !dirs.length) return false
+  for (const dir of dirs) {
+    for (const bin of bins) {
+      for (const ext of exts) {
+        try {
+          const info = await statFn(join(dir, bin + ext))
+          if (!info || typeof info.isFile !== 'function' || !info.isFile()) continue
+          if (platform !== 'win32' && typeof info.mode === 'number' && (info.mode & 0o111) === 0) continue
+          return true
+        } catch {
+          // Ignore ENOENT / EACCES / EPERM and continue safely.
+        }
+      }
+    }
+  }
+  return false
+}
+
+function hasNonEmptyEnvReadOnly(env, keys) {
+  if (!env || typeof env !== 'object') return false
+  return keys.some(key => Object.hasOwn(env, key) && typeof env[key] === 'string' && env[key].trim().length > 0)
+}
+
+export async function probeCliAuthReadOnly(plugins = [], options = {}) {
+  const list = Array.isArray(plugins) ? plugins : []
+  const byId = new Map(list.filter(p => p && typeof p.id === 'string').map(p => [p.id, p]))
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform
+  const env = options.env && typeof options.env === 'object' ? options.env : process.env
+  const statFn = typeof options.stat === 'function' ? options.stat : stat
+  let home = ''
+  try {
+    home = typeof options.homeDir === 'string' ? options.homeDir : homedir()
+  } catch {
+    home = ''
+  }
+  const dirs = cliPathDirs(env, platform)
+  const exts = cliPathExts(env, platform)
+  const items = []
+  const seen = new Set()
+
+  for (const spec of cliAuthSpecs) {
+    seen.add(spec.id)
+    const plugin = byId.get(spec.id)
+    const installed = plugin?.available === true ||
+      Boolean(spec.id === 'dsh' && typeof plugin?.version === 'string' && plugin.version.trim()) ||
+      await hasBinaryOnPathReadOnly(spec.bins, dirs, exts, platform, statFn)
+    let authState = 'missing'
+    if (installed) {
+      let authenticated = (spec.trustPluginAvailable && plugin?.available === true) ||
+        hasNonEmptyEnvReadOnly(env, spec.envVars)
+      if (!authenticated && home) {
+        for (const file of spec.credFiles(home)) {
+          if (await hasNonEmptyFileReadOnly(file, statFn)) {
+            authenticated = true
+            break
+          }
+        }
+      }
+      authState = authenticated ? 'ready' : 'installed_unauthenticated'
+    }
+    items.push({
+      id: spec.id,
+      title: spec.title,
+      authState,
+      ...(authState === 'installed_unauthenticated' ? { loginCommand: spec.loginCommand } : {}),
+    })
+  }
+
+  for (const plugin of list) {
+    if (!plugin || typeof plugin.id !== 'string' || seen.has(plugin.id) || plugin.enabled === false) continue
+    seen.add(plugin.id)
+    items.push({
+      id: plugin.id,
+      title: cleanText(String(plugin.title || plugin.id)),
+      authState: plugin.available === true ? 'ready' : 'missing',
+    })
+  }
+
+  const readyCount = items.filter(item => item.authState === 'ready').length
+  const unauthenticatedCount = items.filter(item => item.authState === 'installed_unauthenticated').length
+  const missingCount = items.filter(item => item.authState === 'missing').length
+  return {
+    items,
+    allReady: items.length > 0 && readyCount === items.length,
+    readyCount,
+    unauthenticatedCount,
+    missingCount,
+  }
 }

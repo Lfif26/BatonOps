@@ -1,8 +1,15 @@
+import { git } from '../src/git.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Core } from '../src/core.ts'
+import { Registry } from '../src/registry.ts'
+import { applyDelta } from '../desktop/m11-workspace.js'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   SNAPSHOT_SUMMARY_VERSION, applySnapshotDelta, buildSnapshotDelta, buildSnapshotSummary,
-  selectEventPage, selectTaskDetail, snapshotCursor,
+  selectEventPage, selectTaskDetail, snapshotCursor, snapshotWireViews,
   type SnapshotProjectionInput, type SnapshotEvent, type SnapshotSummaryOptions,
 } from '../src/snapshot-summary.ts'
 
@@ -345,4 +352,230 @@ test('historical acceptance survives summary, delta, task detail and oversized e
   assert.equal(page.items[0].type,'task.accepted')
   assert.deepEqual(page.items[0].data,{historicalOnly:true})
   assert.ok(bytes(page)<=512)
+})
+
+test('渐进瘦身按顺序移除历史预览、重试和流程，保留活动与审批 Run', () => {
+  const profile = {id:'shared',model:'test-model',permissionMode:'workspace-write'}
+  const source = buildSnapshotSummary(full({
+    profiles:[profile],events:[event(1)],
+    tasks:[{id:'past',status:'done',prompt:'正文',workflow:[{moduleId:'review',result:'已审'}]},
+      {id:'active',status:'review',prompt:'待审'}],
+    runs:[{id:'last',taskId:'past',profile,result:'完成'}, {id:'retry',taskId:'past',status:'failed'},
+      {id:'new',taskId:'active'}, {id:'live',taskId:'active',live:true},
+      {id:'ask',taskId:'active',pendingRequests:[{requestId:'question'}]}],
+  }))
+  const [normal,quiet,short,latest,minimal] = [...snapshotWireViews(source)]
+  assert.equal(normal,source)
+  assert.equal(quiet.recentEvents.length,0)
+  assert.equal(quiet.tasks[0].promptPreview,'正文')
+  assert.equal(short.tasks[0].promptPreview,undefined)
+  assert.equal(short.runs.length,5)
+  assert.deepEqual(latest.runs.map(run=>run.id),['last','new','live','ask'])
+  assert.equal(latest.runs[0].profile,undefined)
+  assert.equal(latest.runs[0].profileId,'shared')
+  assert.ok(latest.tasks[0].workflow)
+  assert.equal(minimal.tasks[0].workflow,undefined)
+  assert.equal(minimal.tasks[1].promptPreview,'待审')
+  assert.deepEqual(minimal.pendingRequests,source.pendingRequests)
+  assert.deepEqual(minimal.counts,source.counts)
+})
+
+test('长期项目 283/401、350/550 和千单历史共用同一个限长视图与桌面游标', async t => {
+  const root = mkdtempSync(join(tmpdir(),'ao-wire-'))
+  git(root,['init','-q','-b','main'])
+  const core = new Core(root,new Registry())
+  const store = core.store, db = store.db
+  t.after(() => { db.close(); rmSync(root,{recursive:true,force:true,maxRetries:5}) })
+  const cap = 1024 * 1024 - 256
+  const at = '2026-12-01T12:34:56.000Z'
+  const body = '工单正文'.repeat(180)
+  const workflow = JSON.stringify(['design','code','review','git'].map(moduleId =>
+    ({moduleId,status:'completed',updatedAt:at,profileId:'dsh',result:body})))
+  const profile = JSON.stringify({id:'dsh',name:'历史配置',model:'historic-model',adapter:'dsh',
+    permissionMode:'read-only',effort:'high',workdir:'fixture/'.repeat(60)})
+  const task = db.prepare(`INSERT INTO tasks(id,title,prompt,acceptance,profileId,dependencies,status,updatedAt,workflow)
+    VALUES(?,?,?,?,'dsh','[]',?,?,?)`)
+  const attempt = db.prepare('INSERT INTO attempts VALUES(?,?,NULL,?)')
+  const run = db.prepare(`INSERT INTO runs(id,taskId,attemptId,status,profile,startedAt,updatedAt,result,workdir,cwd)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`)
+  function addRun(id:string,i:number,status:string) {
+    attempt.run('A-'+id,'T-'+i,at)
+    run.run(id,'T-'+i,'A-'+id,status,profile,at,at,body,'path/'.repeat(100),'cwd/'.repeat(50))
+  }
+  const states = ['running','queued','waiting','blocked','review','changes_requested']
+  function seed(start:number,end:number,retries:number) {
+    db.exec('BEGIN')
+    for (let i=start;i<end;i++) {
+      task.run('T-'+i,'任务 '+i,body,body,states[i] ?? (i%2?'done':'cancelled'),at,workflow)
+      if (i-start < retries-(end-start)) addRun('retry-'+i,i,'failed')
+      if (i-start<retries) addRun('old-'+i,i,i===6?'waiting_user':'failed')
+      addRun('R-'+i,i,i===0?'running':'succeeded')
+    }
+    db.exec('COMMIT')
+  }
+  const request = db.prepare('INSERT INTO requests VALUES(?,?,?)')
+  const summary = async () => wire(await core.request('snapshot.summary',{}))
+  async function verify(n:number,total:number) {
+    const {input} = (core as any).snapshotProjection({})
+    const raw = (core as any).snapshotWithPreviews(buildSnapshotSummary(input))
+    const original = bytes({...raw,cursor:snapshotCursor(raw),earliestAvailableSeq:input.earliestAvailableSeq})
+    const view = await summary()
+    t.diagnostic(n+'/'+total+' bytes '+original+' -> '+bytes(view))
+    assert.ok(original>1.25*1024*1024 && bytes(view)<=cap)
+    assert.equal(view.tasks.length,n)
+    assert.equal(view.counts.runs,total)
+    assert.equal(view.pendingRequests[0].runId,'old-6')
+    assert.ok(view.runs.some((r:any)=>r.id==='old-6'))
+    const ids = new Set(view.runs.map((r:any)=>r.id))
+    for (const row of view.tasks) {
+      assert.equal(row.latestRunId,'R-'+row.id.slice(2))
+      assert.ok(ids.has(row.latestRunId))
+      if (Number(row.id.slice(2))<=6) {
+        assert.ok(row.promptPreview)
+        assert.ok(view.runs.find((r:any)=>r.id===row.latestRunId).resultPreview)
+      } else assert.equal(row.promptPreview,undefined)
+    }
+    const historic = view.runs.find((r:any)=>r.id==='R-20')
+    assert.equal(historic.profile.model,'historic-model')
+    assert.equal(historic.profile.permissionMode,'read-only')
+    assert.equal(historic.resultPreview,undefined)
+    return view
+  }
+  seed(0,283,118)
+  request.run('old-6','q1',JSON.stringify({requestId:'q1',question:'确认？'}))
+  await verify(283,401)
+  seed(283,350,82)
+  let view = await verify(350,550)
+  const detail = await core.request('snapshot.taskDetail',{id:'T-20'})
+  assert.equal(detail.task.prompt,body)
+  assert.equal(detail.runs.length,2)
+  async function poll(unchanged:boolean) {
+    const delta = wire(await core.request('snapshot.delta',{cursor:view.cursor}))
+    assert.equal(delta.mode,'delta')
+    assert.equal(delta.unchanged,unchanged)
+    assert.ok(bytes(delta)<=cap)
+    view = applyDelta(view,delta).summary
+    assert.deepEqual(view.cursor,(await summary()).cursor)
+    return delta
+  }
+  await poll(true)
+  await poll(true)
+  task.run('T-new','新增任务',body,body,'queued',at,workflow)
+  store.event('task.created','新增任务','T-new')
+  const created = await poll(false)
+  assert.deepEqual(created.changedTasks.map((row:any)=>row.id),['T-new'])
+  assert.equal(created.newEvents.length,1)
+  addRun('R-next',20,'running')
+  db.prepare("UPDATE tasks SET status='running' WHERE id='T-20'").run()
+  request.run('R-next','q2',JSON.stringify({requestId:'q2'}))
+  const started = await poll(false)
+  assert.deepEqual(started.changedRuns.map((r:any)=>r.id),['R-next'])
+  assert.deepEqual(started.removedRunIds,['R-20'])
+  assert.equal(view.pendingRequests.length,2)
+  await poll(true)
+  seed(350,1000,0)
+  const rebuild = wire(await core.request('snapshot.delta',{}))
+  assert.equal(rebuild.mode,'full_rebuild')
+  assert.ok(bytes(rebuild)<=cap)
+  view = applyDelta(view,rebuild).summary
+  t.diagnostic('1001 tasks rebuild bytes '+bytes(rebuild))
+  assert.equal(view.compactHistory,true)
+  assert.equal(view.tasks.length,1001)
+  assert.ok(view.milestones)
+  await poll(true)
+  request.run('R-next','huge',JSON.stringify({requestId:'huge',question:'x'.repeat(cap)}))
+  await assert.rejects(async()=>summary(),/无法生成安全大小/)
+  await assert.rejects(async()=>core.request('snapshot.delta',{cursor:view.cursor}),/无法生成安全大小/)
+})
+
+test('临界摘要保留 Level 0，重建按实际外壳裁剪且两种游标均可连续轮询', async t => {
+  const root = mkdtempSync(join(tmpdir(),'ao-boundary-'))
+  git(root,['init','-q','-b','main'])
+  const core = new Core(root,new Registry())
+  t.after(() => { core.store.db.close(); rmSync(root,{recursive:true,force:true,maxRetries:5}) })
+  const cap = 1024 * 1024 - 256
+  const summary = () => core.request('snapshot.summary',{})
+  const delta = (cursor?:any) => core.request('snapshot.delta',{cursor})
+  core.store.event('activity','保留此事件'.repeat(30))
+  core.store.set('quota',{padding:''})
+  const padding = cap-10-bytes(await summary())
+  core.store.set('quota',{padding:'x'.repeat(padding)})
+  const initial = await summary()
+  assert.equal(bytes(initial),cap-10)
+  assert.ok(initial.recentEvents.length)
+  const rebuild = await delta()
+  assert.equal(rebuild.mode,'full_rebuild')
+  assert.ok(bytes(rebuild)<=cap)
+  assert.deepEqual(rebuild.summary.recentEvents,[])
+  t.diagnostic('boundary summary '+bytes(initial)+' bytes, rebuild '+bytes(rebuild)+' bytes')
+  for (let cursor of [initial.cursor,rebuild.nextCursor]) {
+    for (let i=0;i<2;i++) {
+      const reply = await delta(cursor)
+      assert.equal(reply.mode,'delta')
+      assert.equal(reply.unchanged,true)
+      assert.deepEqual(reply.nextCursor,cursor)
+      cursor=reply.nextCursor
+    }
+  }
+  // The shorter initial rebuild reason can fit even if event_window_bounded cannot.
+  const overhead = bytes({...rebuild,summary:{...initial,cursor:undefined,earliestAvailableSeq:undefined},
+    nextCursor:initial.cursor})-bytes(initial)
+  core.store.set('quota',{padding:'x'.repeat(padding-overhead+10)})
+  const exact = await delta()
+  assert.equal(bytes(exact),cap)
+  assert.ok(exact.summary.recentEvents.length)
+  assert.equal((await delta(exact.nextCursor)).unchanged,true)
+})
+
+test('nested escaped JSON, escaped-space and unclosed escaped-quote credentials redact cleanly in summary and task detail', () => {
+  const doubleNested = JSON.stringify({
+    payload: JSON.stringify({
+      password: 'FULL_CANARY',
+      apiKey: 'KEY_CANARY',
+      token: 'TOK_CANARY',
+      secret: 'SEC_CANARY',
+      Authorization: 'Bearer AUTH_CANARY',
+      Cookie: 'a=1; b=COOKIE_CANARY',
+      ok: true,
+    }),
+  })
+  const tripleNested = JSON.stringify({
+    outer: JSON.stringify({
+      payload: JSON.stringify({
+        password: 'TRIPLE_CANARY "INNER_CANARY"',
+        token: 'TOK_CANARY',
+      }),
+    }),
+  })
+  const escapedSpace = 'password=alpha\\ TAIL_CANARY API_KEY=p1\\ p2\\ KEY_CANARY token=foo\\\\ TOK_CANARY,操作成功。'
+  const unclosedEscaped = '\\"password\\":\\"alpha UNCLOSED_CANARY'
+  const nestedSingle = JSON.stringify({
+    payload: JSON.stringify({
+      message: "password='alpha\\' TAIL_CANARY' 保留单引号后文",
+      ok: true,
+    }),
+  })
+  const legacyEscapedSpace = '\\"password\\":\\"[已隐藏]\\" TAIL_CANARY\\"'
+  const snapshot = full({
+    tasks: [{ id: 'task-a', title: 'T', status: 'running', prompt: doubleNested, acceptance: escapedSpace }],
+    runs: [{ id: 'run-a', taskId: 'task-a', status: 'running', result: tripleNested }],
+    events: [
+      event(1, { message: doubleNested }),
+      event(2, { message: tripleNested }),
+      event(3, { message: escapedSpace }),
+      event(4, { message: unclosedEscaped }),
+      event(5, { message: nestedSingle }),
+      event(6, { message: legacyEscapedSpace }),
+    ],
+  })
+  const summary = buildSnapshotSummary(snapshot)
+  const detail = selectTaskDetail(snapshot, 'task-a')
+  const page = selectEventPage(snapshot.events!, { taskId: 'task-a' })
+  const canaryRe = /FULL_CANARY|KEY_CANARY|TOK_CANARY|SEC_CANARY|AUTH_CANARY|COOKIE_CANARY|TRIPLE_CANARY|INNER_CANARY|TAIL_CANARY|UNCLOSED_CANARY/
+  for (const out of [summary, detail, page]) {
+    assert.doesNotMatch(JSON.stringify(out), canaryRe)
+  }
+  assert.ok(detail?.events.items.find(e => e.seq === 1)?.message?.includes('\\"ok\\":true'))
+  assert.ok(detail?.events.items.find(e => e.seq === 3)?.message?.endsWith(',操作成功。'))
+  assert.ok(detail?.events.items.find(e => e.seq === 5)?.message?.includes('保留单引号后文'))
 })

@@ -1,4 +1,5 @@
-import type { Store } from './store.ts'
+import {decodeStoredData, type Store} from './store.ts'
+import {decodeStoredText,redactText} from './snapshot-summary.ts'
 
 /**
  * 程序化 Watchdog。
@@ -275,11 +276,8 @@ function clip(value: unknown, max = 240): string {
 
 /** Sanitize complete strings before truncation; quoted credentials may contain spaces. */
 function safeSummary(value: unknown, max = 180): string {
-  const safe = text(value)
-    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi, '[已隐藏]')
-    .replace(/(?:\bsk-[a-z0-9_-]{12,}|\bgh[pousr]_[a-z0-9_]{12,}|\bgithub_pat_[a-z0-9_]{12,}|\bBearer\s+[a-z0-9_.~+/\-=]{8,})/gi, '[已隐藏]')
-    .replace(/((?:\b(?:authorization|api[-_]?key|access[-_]?token|refresh[-_]?token|token|password|(?:client[-_]?)?secret)|凭据)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s,;}]+)/gi, '$1[已隐藏]')
-    .replace(/(--(?:api[-_]key|token|password|secret)\s+)(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s,;}]+)/gi, '$1[已隐藏]')
+  const safe = redactText(text(value))
+    .replace(/\b(?:gh[pousr]_|github_pat_)[a-z0-9_]{12,}/gi, '[已隐藏]')
     .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')
     .trim()
   return clip(safe, max)
@@ -878,7 +876,7 @@ function readEventSummaries(store: Store) {
       SELECT MAX(seq) FROM events WHERE runId IS NOT NULL GROUP BY runId
     )`).all() as any[]
   for (const row of latestRows) {
-    const event = eventRecord(row)
+    const event = eventRecord({...row, message: decodeStoredText(String(row.message))})
     if (event?.runId) latest.set(event.runId, event)
   }
   const placeholders = WATCHDOG_PROGRESS_EVENT_TYPES.map(() => '?').join(',')
@@ -887,7 +885,7 @@ function readEventSummaries(store: Store) {
       SELECT MAX(seq) FROM events WHERE runId IS NOT NULL AND type IN (${placeholders}) GROUP BY runId
     )`).all(...WATCHDOG_PROGRESS_EVENT_TYPES) as any[]
   for (const row of progressRows) {
-    const event = eventRecord(row)
+    const event = eventRecord({...row, message: decodeStoredText(String(row.message))})
     if (event?.runId) progress.set(event.runId, event)
   }
   const signals = [...interactionEventTypes, ...quotaEventTypes]
@@ -899,9 +897,9 @@ function readEventSummaries(store: Store) {
   const evidence = signalRows.map(row => {
     let data: unknown
     if (quotaEventTypes.has(String(row.type))) {
-      try { data = JSON.parse(String(row.data)) } catch { /* Old evidence may have invalid JSON. */ }
+      try { data = decodeStoredData(JSON.parse(String(row.data))) } catch { /* Old evidence may have invalid JSON. */ }
     }
-    return eventRecord({...row, data})!
+    return eventRecord({...row, message: decodeStoredText(String(row.message)), data})!
   })
   return {latest, progress, evidence}
 }
@@ -944,7 +942,7 @@ function readRecentAttention(store: Store): WatchdogAttention[] {
   return rows.map(row => {
     let data: any = {}
     try {
-      const parsed = JSON.parse(String(row.data))
+      const parsed = decodeStoredData(JSON.parse(String(row.data)))
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed
     } catch { /* 旧提醒数据损坏时仍保留事件本身。 */ }
     return {
@@ -953,7 +951,7 @@ function readRecentAttention(store: Store): WatchdogAttention[] {
       taskId: row.taskId == null ? null : String(row.taskId),
       runId: row.runId == null ? null : String(row.runId),
       phaseId: text(data?.phaseId),
-      message: clip(row.message, 500),
+      message: clip(decodeStoredText(String(row.message)), 500),
       noProgressMs: Number.isFinite(Number(data?.noProgressMs)) ? Number(data.noProgressMs) : 0,
       thresholdMs: Number.isFinite(Number(data?.thresholdMs)) ? Number(data.thresholdMs) : 0,
     }

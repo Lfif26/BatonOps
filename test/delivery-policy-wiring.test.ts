@@ -38,7 +38,9 @@ function fixture(t: TestContext, run?: Adapter['run'], repository?: string) {
     execution.live.delete(worker.runId)
   }
   t.after(async () => {
-    await Promise.allSettled(executions.values())
+    // A fast delivery can enqueue an independent review while it finishes.
+    // Iterate the live map so that children also drain before closing SQLite.
+    for (const completion of executions.values()) await completion
     if (core.store.db.isOpen) core.store.db.close()
   })
   return {core, root, store: core.store, observed, executions}
@@ -72,7 +74,11 @@ test('项目默认 standard，保存按修订 CAS，非法输入保持原值', a
   for (const deliveryMode of ['FAST', '', null, false]) {
     await assert.rejects(core.request('policy.save', {deliveryMode, expectedRevision: 1}), /deliveryMode/)
   }
-  const {autoQualityReview, ...persisted} = saved
+  const {autoQualityReview, autoMerge, strictSupervisorBinding, ...persisted} = saved
+  assert.equal(autoMerge,true)
+  assert.equal(Object.hasOwn(store.get('runtimePolicy'),'autoMerge'),false)
+  assert.equal(strictSupervisorBinding,false)
+  assert.equal(Object.hasOwn(store.get('runtimePolicy'),'strictSupervisorBinding'),false)
   assert.equal(autoQualityReview, true)
   assert.deepEqual(store.get('runtimePolicy'), persisted)
   store.db.close()
@@ -560,7 +566,8 @@ for (const mode of ['fast', 'standard'] as const) {
     const {revision} = await core.request('task.review', {id})
     const input = {id, revision, summary: '手工核验'}
     await assert.rejects(core.request('task.accept', input), /受保护路径/)
-    await assert.rejects(core.request('task.verify', {...input, passed: true}), /受保护路径/)
+    assert.equal((await core.request('task.verify', {...input, passed: true})).passed, true)
+    await assert.rejects(core.request('task.accept', input), /受保护路径/)
     const [sourceHead, sourceTree] = revision.split('/')
     const task = store.task(id), internal = core as any
     const paths = await internal.publicationPaths(base, sourceTree, base)
@@ -709,7 +716,7 @@ test('P1-02: strict 冻结义务贯穿手动、自动、重试和最终授权；
   assert.equal(frozen.mode, 'strict')
   assert.equal(frozen.steps.llmCodeReview, 'required')
   assert.equal(acceptancePlan(store, id), null)
-  const request = {id, revision, summary: '只核对当前版本'}
+  const request = {id, revision, summary: '只核对当前版本',approval:undefined as string|undefined}
   const initial = store.task(id).revision
   const internal = core as any
   const paths = await internal.publicationPaths(base, sourceTree, base)
@@ -717,7 +724,7 @@ test('P1-02: strict 冻结义务贯穿手动、自动、重试和最终授权；
     const task = store.task(id)
     const req = {taskId: id, taskRevision: task.revision, runId: run.id, bindingRevision: task.revision,
       base, sourceHead, sourceTree, targetBranch: 'main', expectedTargetHead: base}
-    return internal.publishContext.run({request: req, paths, kind: task.kind, sourceTaskId: null,
+    return internal.publishContext.run({request: req, approval:request.approval, paths, kind: task.kind, sourceTaskId: null,
       auditKey: null, policyKey: JSON.stringify(store.run(run.id).deliveryPolicy),
       initialPolicyKey: JSON.stringify(internal.livePolicyKey(task)),
       planKey: internal.planKey(acceptancePlan(store,id))}, () => internal.readPublicationBinding(req))
@@ -732,7 +739,8 @@ test('P1-02: strict 冻结义务贯穿手动、自动、重试和最终授权；
   }
   assert.equal(binding(), null)
   await assert.rejects(core.request('task.accept', request), /角色审查未通过/)
-  await assert.rejects(core.request('task.verify', {...request, passed: true}), /角色审查未通过/)
+  assert.equal((await core.request('task.verify', {...request, passed: true})).passed, true)
+  await assert.rejects(core.request('task.accept', request), /角色审查未通过/)
   unchanged()
   assert.equal(store.task(id).revision, initial)
 
@@ -746,6 +754,8 @@ test('P1-02: strict 冻结义务贯穿手动、自动、重试和最终授权；
   const until = Date.now() + 15_000
   while (internal.workflowPending.size && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(store.task(child.id).status, 'done')
+  assert.equal(binding(),null)
+  request.approval=(await core.request('task.review',{id})).approval
   assert.equal(binding()?.authorized, true)
   const beforeRevocation = store.get('runtimePolicy')
   for (const revoked of [true, 'false', 0, null]) {
@@ -835,7 +845,7 @@ test('P1-02 R3: unchanged ordinary delivery preserves a newer protected target f
   git(repo,['commit','-m','baseline'])
   for(const id of ['docs','review','git']) await core.request('module.save',{id,enabled:false})
   await core.request('policy.save',{deliveryMode:'standard',autoQualityReview:false,autoMerge:true})
-  const {id}=await create(core)
+  const {id}=await create(core,{mergeHold:true})
   const run=await dispatch(core,id)
   await executions.get(run.id)
   const {revision}=await core.request('task.review',{id})
@@ -843,9 +853,12 @@ test('P1-02 R3: unchanged ordinary delivery preserves a newer protected target f
   git(repo,['add','--','src/core.ts'])
   git(repo,['commit','-m','update target content'])
   const target=git(repo,['rev-parse','main'])
+  assert.equal(store.task(id).status,'review')
+  await core.request('task.mergeGate',{id,mergeHold:false})
   const acceptance={id,revision,summary:'verified ordinary delivery'}
   await core.request('policy.save',{deliveryMode:'strict'})
-  await assert.rejects(core.request('task.accept',acceptance),{code:'merged_tree_verification_required'})
+  // Live strict now refuses even before merged-tree verification.
+  await assert.rejects(core.request('task.accept',acceptance),/角色审查未通过/)
   assert.equal(git(repo,['rev-parse','main']),target)
   await core.request('policy.save',{deliveryMode:'standard'})
   const result=await core.request('task.accept',acceptance)
@@ -853,6 +866,21 @@ test('P1-02 R3: unchanged ordinary delivery preserves a newer protected target f
   assert.equal(git(repo,['show','main:src/core.ts']),'new target content')
   assert.equal(git(repo,['show','main:note.txt']),'worker note')
   assert.equal(git(repo,['diff','--name-only',target,'main']),'note.txt')
+
+  // An ordinary target delta is outside the narrow protected-only exception.
+  const next=await create(core,{mergeHold:true})
+  const nextRun=await dispatch(core,next.id)
+  await executions.get(nextRun.id)
+  writeFileSync(path.join(store.latest(next.id).cwd,'second.txt'),'second')
+  const checked=await core.request('task.review',{id:next.id})
+  writeFileSync(path.join(repo,'other.txt'),'target')
+  git(repo,['add','--','other.txt'])
+  git(repo,['commit','-m','independent target change'])
+  const advanced=git(repo,['rev-parse','main'])
+  await core.request('task.mergeGate',{id:next.id,mergeHold:false})
+  await assert.rejects(core.request('task.accept',{id:next.id,revision:checked.revision,summary:'check combination'}),
+    {code:'merged_tree_verification_required'})
+  assert.equal(git(repo,['rev-parse','main']),advanced)
 })
 
 test('P1-02 R3: candidate policy always requires review for protected applied paths', async t => {
@@ -890,10 +918,11 @@ test('P1-02 R3: candidate policy always requires review for protected applied pa
 })
 
 test('P1-02 R4: policy drift during candidate delta read refuses narrow equivalence and publication', async t => {
-  const scenarios: readonly {name: string; initial: 'strict' | 'standard'; drift: readonly ('standard' | 'fast' | 'strict')[]}[] = [
+  const scenarios: readonly {name: string; sync?: boolean; initial: 'strict' | 'standard'; drift: readonly ('standard' | 'fast' | 'strict')[]}[] = [
     {name: 'strict -> standard', initial: 'strict', drift: ['standard']},
     {name: 'standard -> fast', initial: 'standard', drift: ['fast']},
     {name: 'standard -> strict -> standard', initial: 'standard', drift: ['strict', 'standard']},
+    {name: 'run.sync -> final candidate -> strict', sync: true, initial: 'standard', drift: ['strict']},
   ]
   for (const scenario of scenarios) {
     const area = mkdtempSync(path.join(tmpdir(), 'ao-p102-r4-'))
@@ -918,16 +947,29 @@ test('P1-02 R4: policy drift during candidate delta read refuses narrow equivale
     git(repo, ['commit', '-m', 'baseline'])
     for (const id of ['docs', 'review', 'git']) await core.request('module.save', {id, enabled: false})
     await core.request('policy.save', {deliveryMode: 'standard', autoQualityReview: false, autoMerge: true})
-    const {id} = await create(core)
+    const {id} = await create(core,{mergeHold:true})
     const run = await dispatch(core, id)
     await executions.get(run.id)
+    if(scenario.sync){
+      store.markTask(id,'failed')
+      store.db.prepare("UPDATE runs SET status='failed',sessionId='native' WHERE id=?").run(run.id)
+      const synced=await core.request('run.sync',{id:run.id})
+      assert.deepEqual(synced.deliveryPolicy,run.deliveryPolicy)
+      assert.equal(store.latest(id).id,synced.id)
+    }
     const {revision} = await core.request('task.review', {id})
     writeFileSync(path.join(repo, 'src', 'core.ts'), 'new target content\n')
     git(repo, ['add', '--', 'src/core.ts'])
     git(repo, ['commit', '-m', 'update target content'])
     const target = git(repo, ['rev-parse', 'main'])
+    assert.equal(store.task(id).status,'review')
+    await core.request('task.mergeGate',{id,mergeHold:false})
     if (scenario.initial !== 'standard') {
       await core.request('policy.save', {deliveryMode: scenario.initial})
+      await assert.rejects(core.request('task.accept',{id,revision,summary:scenario.name}),/角色审查未通过/)
+      assert.equal(git(repo,['rev-parse','main']),target)
+      // Start a fresh standard attempt, then race the entire strict -> standard transition.
+      await core.request('policy.save',{deliveryMode:'standard'})
     }
     const internal = core as any
     const origDelta = internal.publicationDelta.bind(core)
@@ -937,6 +979,7 @@ test('P1-02 R4: policy drift during candidate delta read refuses narrow equivale
       // Trigger interleaved policy.save only during candidate merged-tree delta read (not initial publicationPaths).
       if (!drifted && from === target && to !== revision.split('/')[1]) {
         drifted = true
+        if(scenario.initial==='strict')await core.request('policy.save',{deliveryMode:'strict'})
         for (const mode of scenario.drift) {
           await core.request('policy.save', {deliveryMode: mode})
         }
@@ -953,4 +996,51 @@ test('P1-02 R4: policy drift during candidate delta read refuses narrow equivale
     const ops = store.db.prepare('SELECT COUNT(*) AS n FROM publish_operations').get() as {n: number}
     assert.equal(ops.n, 0, scenario.name + ' must not admit any publish operation to SQL journal')
   }
+})
+
+test('run.sync 保留同一次策略，实时 strict 与撤销拦截，后续派发执行新下限',async t=>{
+  const {core,store,complete,unchanged}=escalationFixture(t)
+  await core.request('policy.save',{autoQualityReview:false,autoMerge:false})
+  const {id}=await create(core)
+  await dispatch(core,id)
+  const run=complete(id)
+  writeFileSync(path.join(run.cwd,'ordinary.txt'),'change')
+  store.markTask(id,'failed')
+  store.db.prepare("UPDATE runs SET status='failed',sessionId='native' WHERE id=?").run(run.id)
+  await core.request('policy.save',{deliveryMode:'strict'})
+  const synced=await core.request('run.sync',{id:run.id})
+  assert.deepEqual(synced.deliveryPolicy,run.deliveryPolicy)
+  const {revision}=await core.request('task.review',{id})
+  const accept=()=>core.request('task.accept',{id,revision,summary:'同步结果'})
+  await assert.rejects(accept(),/角色审查未通过/)
+  await core.request('policy.save',{emergencyRevocation:true})
+  await assert.rejects(accept(),/撤销/)
+  unchanged(id)
+  await core.request('policy.save',{emergencyRevocation:false})
+  store.markTask(id,'failed')
+  assert.equal((await dispatch(core,id)).deliveryPolicy.mode,'strict')
+})
+
+test('run.sync 后 fork 保留原尝试并对派生执行应用 strict 下限',async t=>{
+  const {core,store,complete,unchanged}=escalationFixture(t)
+  await core.request('policy.save',{autoQualityReview:false,autoMerge:false})
+  const {id}=await create(core)
+  await dispatch(core,id)
+  const prior=complete(id)
+  store.markTask(id,'failed')
+  store.db.prepare("UPDATE runs SET status='failed',sessionId='native' WHERE id=?").run(prior.id)
+  await core.request('policy.save',{deliveryMode:'strict'})
+  const synced=await core.request('run.sync',{id:prior.id})
+  assert.deepEqual(synced.deliveryPolicy,prior.deliveryPolicy)
+  const fork=await core.request('task.handoff',{id,fromRunId:synced.id,profileId:'codex',
+    mode:'fork',note:'派生同步结果',expectedRevision:store.task(id).revision,requestId:'sync-fork'})
+  assert.equal(fork.status,'completed',fork.diagnostic)
+  store.markTask(id,'done')
+  const child=fork.targetTaskId
+  const run=complete(child,fork.git.commit)
+  assert.equal(run.deliveryPolicy.mode,'strict')
+  writeFileSync(path.join(run.cwd,'ordinary.txt'),'fork')
+  const {revision}=await core.request('task.review',{id:child})
+  await assert.rejects(core.request('task.accept',{id:child,revision,summary:'派生'}),/角色审查未通过/)
+  unchanged(child)
 })

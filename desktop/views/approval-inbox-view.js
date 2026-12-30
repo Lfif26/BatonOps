@@ -7,8 +7,9 @@ const origins = new Map([['approval','approval'],['run.approval','approval'],
   ['user_input','user_input'],['run.user_input','user_input']])
 const terminals = new Map([['user.answered','已回答'],['request.expired','已过期'],
   ['request.cancelled','已取消'],['request.resolved','已解决']])
-const decisions = new Map([['accept','允许一次'],['allowed-once','允许一次'],['decline','拒绝'],
-  ['rejected','拒绝'],['cancel','取消'],['cancelled','取消']])
+const decisions = new Map([['accept','允许一次'],['allowed-once','允许一次'],['acceptForSession','本会话允许'],
+  ['decline','拒绝'],['rejected','拒绝'],['cancel','取消'],['cancelled','取消']])
+const allowDecisions = new Set(['accept','allowed-once','acceptForSession'])
 const filters = [['all','全部'],['approval','仅审批'],['user_input','仅提问'],['terminal','已失效']]
 const liveStates = new Set(['running','waiting_user','waiting_input'])
 const id = value => hasText(value) || Number.isSafeInteger(value) ? String(value) : null
@@ -63,13 +64,15 @@ function model(task, run, req, events, project, complete) {
     liveStates.has(run.status) && req.answerable !== false)
   return item
 }
-function validValue(item,value) {
-  if (!item?.verified || !hasText(value)) return false
+function validValue(item,value,cancel = false) {
+  if (!item?.verified) return false
+  if (cancel) return item.kind === 'user_input' && item.req.hasStagedApproval === true
+  if (!hasText(value)) return false
   const options = choices(item.req)
   if (item.kind === 'user_input') return !options.length || options.includes(value)
   const decision = decisions.get(value)
   return item.kind === 'approval' && Boolean(decision) && options.includes(value) &&
-    (decision !== '允许一次' || item.permission === 'workspace-write')
+    (!allowDecisions.has(value) || item.permission === 'workspace-write')
 }
 function stamp(item) {
   const {kind:_, ...payload} = item.req
@@ -497,12 +500,13 @@ export function createApprovalInboxView({container,call,onSelectTask,onAction,em
       return
     }
     const options = choices(item.req), stampAtRender = stamp(item)
-    const start = (value,label) => {
-      if (busy || refreshing || confirmation || selectedItem !== item || stamp(item) !== stampAtRender || !validValue(item,value)) return
-      confirmation = {item,value,label,stamp:stampAtRender}
+    const start = (value,label,cancel = false) => {
+      if (busy || refreshing || confirmation || selectedItem !== item || stamp(item) !== stampAtRender || !validValue(item,value,cancel)) return
+      confirmation = {item,value,label,cancel,stamp:stampAtRender}
       notice = '';renderDetail('confirm')
     }
     const approval = item.kind === 'approval'
+    const preview = field(item,'preview')
     if (approval) {
       const command = field(item,'command')
       const panel = makeNode(doc,'section','gov-approval-warn',[
@@ -510,7 +514,7 @@ export function createApprovalInboxView({container,call,onSelectTask,onAction,em
           makeNode(doc,'div',null,[node(doc,'strong','ao-text-card','危险 / 受限命令审批 · 请核对命令与工作树路径'),
             node(doc,'p','ao-text-meta',textValue(field(item,'reason')))])]),
         makeNode(doc,'div','gov-cmd-panel',[makeNode(doc,'div','gov-cmd-panel__head',[
-          node(doc,'span','ao-text-meta','调用工具：'+textValue(field(item,'tool'))+' · 原生选项：'+
+          node(doc,'span','ao-text-meta','调用工具：'+textValue(field(item,'tool'))+' · 审批选项：'+
             options.map(x => textValue(x)).join(' / ')),copyControl('复制命令',command)
         ]),node(doc,'pre',null,textValue(command))]),
         makeNode(doc,'p','ao-approval__boundary',[glyph(doc,'lock'),
@@ -519,21 +523,23 @@ export function createApprovalInboxView({container,call,onSelectTask,onAction,em
               '不可批量放行：须逐项核对命令摘要与工作树路径。'])
       ])
       panel.setAttribute('aria-label','命令审批风险与详情')
+      if (hasText(preview)) panel.append(node(doc,'pre','ao-text-meta',textValue(preview)))
       detail.append(panel)
       for (const value of options) {
         const label = decisions.get(value)
         if (!label) continue
-        const button = viewButton(doc,label,() => start(value,label),{name:label === '允许一次' ? 'check' : 'x',
-          cls:label === '允许一次' ? 'ao-btn ao-btn--primary' : 'ao-btn ao-btn--danger'})
+        const isAllow = allowDecisions.has(value)
+        const button = viewButton(doc,label,() => start(value,label),{name:isAllow ? 'check' : 'x',
+          cls:value === 'acceptForSession' ? 'ao-btn' : isAllow ? 'ao-btn ao-btn--primary' : 'ao-btn ao-btn--danger'})
         button.disabled = busy || Boolean(confirmation) || !validValue(item,value)
-        if (label === '允许一次' && !validValue(item,value)) button.title = '权限上限未允许写入操作'
+        if (isAllow && !validValue(item,value)) button.title = '权限上限未允许写入操作'
         mainActions.append(button)
         if (focusLabel === label) button.focus()
       }
     } else {
       const box = makeNode(doc,'section','gov-input-box',[
         node(doc,'strong','ao-text-card','普通提问 · 请选择或填写回复'),
-        node(doc,'p','ao-text-meta',textValue(field(item,'detail') ?? field(item,'reason'),'此操作只回答本条提问，不授予命令权限。'))
+        node(doc,'pre','ao-text-meta',textValue(preview ?? field(item,'detail') ?? field(item,'reason'),'请核对后发送回答。'))
       ])
       let value = confirmation?.value ?? draft
       const answer = viewButton(doc,'发送回答',() => start(value,'发送回答'),{cls:'ao-btn ao-btn--primary',name:'arrow-right'})
@@ -564,19 +570,28 @@ export function createApprovalInboxView({container,call,onSelectTask,onAction,em
         box.append(control)
       }
       detail.append(box);mainActions.append(answer)
+      if (item.req.hasStagedApproval === true) {
+        const label = '取消整批提问'
+        const cancel = viewButton(doc,label,() => start(undefined,label,true),{name:'x',cls:'ao-btn ao-btn--danger'})
+        cancel.disabled = busy || Boolean(confirmation) || !validValue(item,undefined,true)
+        mainActions.append(cancel)
+        if (focusLabel === label) cancel.focus()
+      }
       if (focusLabel === '发送回答') answer.focus()
     }
     const staged = confirmation
     if (staged && staged.item === item) {
-      const isAllow = staged.label === '允许一次'
-      const confirmLabel = approval ? '确认'+staged.label : '确认发送回答'
+      const isAllow = allowDecisions.has(staged.value)
+      const confirmLabel = '确认'+staged.label
       const confirm = viewButton(doc,confirmLabel,() => submit(staged),
         {cls:approval && !isAllow ? 'ao-btn ao-btn--danger-solid' : 'ao-btn ao-btn--primary',name:'check-circle'})
       const cancel = viewButton(doc,'取消返回',() => {if (!busy) {confirmation = null;renderDetail(staged.label)}})
       confirm.disabled = busy;cancel.disabled = busy
       const bar = makeNode(doc,'div','gov-confirm-bar',[makeNode(doc,'div','gov-confirm-bar__copy',[
         node(doc,'strong','ao-text-card',confirmLabel+'？'),
-        node(doc,'span','ao-text-meta','提交前将重新核验请求身份、状态与内容指纹；按 Esc 可取消。')
+        node(doc,'span','ao-text-meta',staged.value === 'acceptForSession'
+          ? '注意：此操作将在当前会话内持续授权同类操作；提交前将重新核验请求身份、状态与内容指纹；按 Esc 可取消。'
+          : '提交前将重新核验请求身份、状态与内容指纹；按 Esc 可取消。')
       ]),makeNode(doc,'div','gov-action-group',[cancel,confirm])])
       bar.dataset.intent = approval ? (isAllow ? 'warn' : 'danger') : 'info'
       bar.setAttribute('role','alert');detail.append(bar)
@@ -612,8 +627,8 @@ export function createApprovalInboxView({container,call,onSelectTask,onAction,em
   }
 
   async function submit(staged) {
-    const {item,value} = staged
-    if (busy || refreshing || destroyed || confirmation !== staged || selectedItem !== item || !validValue(item,value)) return
+    const {item,value,cancel} = staged
+    if (busy || refreshing || destroyed || confirmation !== staged || selectedItem !== item || !validValue(item,value,cancel)) return
     const startVersion = version, startRead = readVersion, initialScope = snapshotScope
     const active = () => !destroyed && version === startVersion && readVersion === startRead &&
       selected === item.key && confirmation === staged && selectedItem === item
@@ -621,7 +636,7 @@ export function createApprovalInboxView({container,call,onSelectTask,onAction,em
     try {
       // Re-read project permission and authoritative pending roster (not the event tail),
       // then scope the lifecycle proof to this task and Run. Core is the final write guard.
-      const current = summaryModel(await call('snapshot.summary',{recentEventLimit:0,previewLimit:32}))
+      const current = summaryModel(await call('snapshot.summary',{recentEventLimit:1,previewLimit:64}))
       if (!active()) return
       if (scope(current) !== initialScope || current.highWaterSeq < snapshot.highWaterSeq) throw Error()
       const freshBase = summaryModels(current).get(item.key)
@@ -633,13 +648,13 @@ export function createApprovalInboxView({container,call,onSelectTask,onAction,em
       }
       const checked = await loadModel(call,freshBase,current,active)
       if (!active()) return
-      if (!checked || stamp(checked) !== staged.stamp || !validValue(checked,value)) {
+      if (!checked || stamp(checked) !== staged.stamp || !validValue(checked,value,cancel)) {
         if (checked?.terminal || checked?.unconfirmed) {
           modelByKey.set(checked.key,checked);setHistory(checked);selectedItem = checked
         }
         throw Error()
       }
-      const result = await send('run.answer',{id:item.runId,requestId:item.requestId,value})
+      const result = await send('run.answer',{id:item.runId,requestId:item.requestId,...(cancel ? {cancel:true} : {value})})
       if (destroyed || snapshotScope !== initialScope) return
       if (result?.applied === false || result?.stale || result?.busy) throw Error()
       const closed = {...checked,terminal:true,verified:false,reason:'已提交'}

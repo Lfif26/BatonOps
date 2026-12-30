@@ -17,10 +17,11 @@ const clock = value => {
   return Number.isNaN(date.valueOf()) ? String(value) : date.toLocaleString('zh-CN', {hour12:false})
 }
 let snapshot, selected, selectedRun, connected = false, inFlight, busy = false
-let detailKey, queueKey, pluginKey, dependencyKey, modalAction, activeModal, noticeTimer
+let detailKey, queueKey, pluginKey, dependencyKey, modalAction, modalSuccessMessage, activeModal, noticeTimer
 let modalRequiresReadback = false
 let workspace, workspaceActive = false, projectGeneration = 0, legacyTimer
 let snapshotFull = false
+let refreshReviewControls
 let fullSnapshot
 const inClassic = () => !workspace || workspace.classic || !workspace.modern
 
@@ -231,7 +232,7 @@ function workerBox(task, runs, events, profile) {
   }
   header.append(badge(run.status))
   if (run.live && run.activity?.message && run.status === 'running') {
-    box.append(el('p',run.activity.message + ' · ' + clock(run.activity.at),'text'))
+    box.append(el('p','执行活动 · ' + clock(run.activity.at) + '（不显示原始命令和输出）','text'))
   }
   box.append(resumeControl(task, runs, run))
   profile = run.profile ?? profile
@@ -353,7 +354,9 @@ function renderDetail() {
   const list = el('ol',null,'timeline')
   for (const e of events) {
     const li = el('li')
-    li.append(el('time',clock(e.at)),el('code',e.type),el('p',e.message,'text'))
+    const summary = e.type === 'activity' || e.type === 'approval'
+      ? '原始命令、参数与输出不在时间线显示。' : e.message
+    li.append(el('time',clock(e.at)),el('code',e.type),el('p',summary,'text'))
     if (e.data?.nativeTeamTask) li.append(teamTaskRow(e.data.nativeTeamTask))
     if (/usage|quota|cost/.test(e.type) && Object.keys(e.data || {}).length) li.append(expandable('用量明细', e.data))
     list.append(li)
@@ -406,6 +409,7 @@ function selectTask(id, runId) {
 function syncConnectionControls() {
   $('open-supervisor').disabled = busy || !connected
   if ($('topbar-open-supervisor')) $('topbar-open-supervisor').disabled = busy || !connected
+  if ($('topbar-jump-supervisor')) $('topbar-jump-supervisor').disabled = busy || !connected
   $('cancel-drain').disabled = busy || !connected
   if (workspace?.enabled) $('approvals').disabled = busy || !connected
   $('create').disabled = !connected || busy || !!snapshot?.project.draining
@@ -427,6 +431,7 @@ function render() {
     $('approvals').onclick = () => void workspace.openInbox()
   }
   const {project,tasks,runs} = snapshot
+  refreshReviewControls?.()
   window.boardAssurance?.refreshOpen?.()
   if(window.boardMilestones) boardMilestones.renderSummary($('milestone-summary'),snapshot.milestones,
     id=>id?selectTask(id):showPanel(boardMilestones.openMilestones))
@@ -474,12 +479,156 @@ function render() {
     if (pluginKey !== key) { renderPlugins(); pluginKey = key }
   }
 }
+const syncLabels = {
+  connecting:'正在连接', timeout:'连接超时', disconnected:'连接中断', failed:'状态读取失败',
+  retrying:'正在重连', recovered:'连接已恢复', connected:'核心已连接',
+}
+const transportTimeout = error => error?.code === 'AO_TIMEOUT' || /超时|timed?\s*out|ETIMEDOUT/i.test(error?.message ?? '')
+const transportDisconnect = error => error?.code === 'AO_OPERATION_UNCERTAIN' ||
+  /连接中断|连接断开|连接已关闭|服务端可能仍在处理|ECONN|EPIPE|socket|offline/i.test(error?.message ?? '')
+let syncState = 'connecting', syncIssue = null, syncPaused = false, syncText, syncButton
+function renderSync(state, repaint = false) {
+  if (!repaint && syncState === state && syncText) return
+  syncState = state
+  const problem = $('problem'), connection = $('connection')
+  if (!syncText) {
+    const glyph = el('span')
+    glyph.append(globalThis.AOBatonIcons.icon('activity'))
+    syncText = el('span',null,'ao-banner__text')
+    syncButton = button('重试连接',() => {
+      if (!workspaceActive || connected || syncState==='retrying' || syncState==='connecting') return
+      syncPaused = false
+      renderSync('retrying')
+      if (window.projects && !workspace) {
+        void setWorkbenchActive(false).then(() => setWorkbenchActive(true))
+      } else void refresh()
+    },'ao-btn')
+    syncButton.dataset.size = 'sm'
+    problem.append(glyph,syncText,syncButton)
+    problem.setAttribute('role','status')
+  }
+  const active = state==='connecting' || state==='retrying'
+  problem.hidden = state==='connected' || state==='recovered'
+  problem.dataset.syncState = state
+  problem.dataset.tone = active ? 'info' : 'warning'
+  const detail = state==='connecting' ? '正在读取项目状态…'
+    : state==='retrying' ? '正在重连…' + (syncIssue ? '上次：'+syncLabels[syncIssue]+'。' : '')
+    : '无法读取最新状态。' + (snapshot ? '下方保留了上次状态，请勿据此重新派发。' : '项目状态尚未确认。')
+  syncText.textContent = syncLabels[state]+' · '+detail + (syncPaused ? ' 自动刷新已暂停，请手动重试。' : '')
+  syncButton.setAttribute('aria-disabled',String(active))
+  syncButton.hidden = state==='connecting'
+  if (problem.hidden && document.activeElement===syncButton) $('m11-refresh')?.focus({preventScroll:true})
+  connection.textContent = syncLabels[state]
+  connection.classList.toggle('online',connected)
+}
+
+function noteSyncRead() {
+  if (!connected && !['connecting','retrying'].includes(syncState)) {
+    syncPaused = false
+    renderSync('retrying')
+  }
+}
+
+let cleanupGeneration = 0
+function invalidateWorktreePanel() {
+  cleanupGeneration++
+  if(activeModal==='工作树清单' && $('dialog').open) $('dialog').close()
+}
 function setConnection(error) {
+  if (error && connected) invalidateWorktreePanel()
+  const wasInterrupted = !connected && syncIssue !== null
   connected = !error
-  $('problem').hidden = connected
-  if (error) $('problem').textContent = '无法读取最新状态 · ' + error.message
-  $('connection').textContent = connected ? '核心已连接' : '连接中断'
-  $('connection').classList.toggle('online',connected)
+  if (error) {
+    syncPaused = /已暂停自动刷新/.test(error.message ?? '')
+    if (!syncPaused || syncIssue===null) syncIssue = transportTimeout(error) ? 'timeout' : transportDisconnect(error) ? 'disconnected' : 'failed'
+    renderSync(syncIssue,syncPaused)
+  } else {
+    syncIssue = null
+    syncPaused = false
+    renderSync(wasInterrupted ? 'recovered' : 'connected')
+  }
+}
+
+let supervisorBadge, supervisorRead
+function supervisorBinding(project) {
+  return typeof project.supervisor === 'string' ? Boolean(project.supervisor.trim()) : Boolean(project.supervisor?.threadId)
+}
+
+function supervisorDisplay(project, managed) {
+  const badge = $('topbar-supervisor')
+  if (!badge || !project) return
+  if (!supervisorBadge) {
+    const original = [$('topbar-supervisor-badge'),$('topbar-supervisor-meta')]
+    for (const item of original) item.hidden = true
+    supervisorBadge = ['外部原生主控','受管主控会话'].map(title => {
+      const body = el('span',null,'ao-supervisor-column')
+      const value = el('span')
+      body.append(el('strong',title),value)
+      badge.append(body)
+      return value
+    })
+    badge.dataset.batonStatus = 'true'
+  }
+  const binding = project.supervisor
+  const conflict = project.supervisorConflict || project.supervisorMigrationConflict
+  const external = conflict ? '绑定待核实'
+    : !supervisorBinding(project) || ['managed','migration'].includes(binding?.source) ? '未绑定 · 运行未知'
+    : binding?.source === 'external' ? '已绑定 · 运行未知' : '已绑定 · 归属未知'
+  const actual = conflict ? '归属待核实' : managed
+  if (supervisorBadge[0].textContent!==external) supervisorBadge[0].textContent = external
+  if (supervisorBadge[1].textContent!==actual) supervisorBadge[1].textContent = actual
+}
+
+function syncSupervisorStatus(summary, force = false) {
+  const project = summary?.project
+  if (!project) return
+  const controlRevision = project.supervisorControlRevision
+  const bindingRevision = project.supervisor?.revision ?? (supervisorBinding(project) ? 0 : null)
+  const key = JSON.stringify([projectGeneration,summary.epoch,project.path,controlRevision,bindingRevision])
+  const current = supervisorRead?.key === key ? supervisorRead : null
+  if (!connected) {
+    supervisorRead = null
+    supervisorDisplay(project,'未知 · 连接中断')
+    return
+  }
+  if (project.supervisorConflict || project.supervisorMigrationConflict || !Number.isSafeInteger(controlRevision)) {
+    supervisorRead = null
+    supervisorDisplay(project,'未知')
+    return
+  }
+  if (current && (current.waiting || !force)) {
+    supervisorDisplay(project,current.label)
+    return
+  }
+  // The project binding does not establish if a managed session exists. Ask the
+  // read-only lifecycle for this revision; retain only display text, not metadata.
+  const read = supervisorRead = {key,label:'正在核实…',waiting:true}
+  supervisorDisplay(project,read.label)
+  void Promise.resolve().then(() => {
+    if (read === supervisorRead && workspaceActive && connected) return api.call('supervisor.state',{})
+  }).then(result => {
+    if (read !== supervisorRead || !workspaceActive || !connected) return
+    if (result?.controlRevision!==controlRevision || result?.bindingRevision!==bindingRevision || !Object.hasOwn(result,'current')) {
+      read.label = '未知 · 待重新核实'
+    } else {
+      const session = result.current
+      if (session===null || session?.managed===false) read.label = '未发现受管会话'
+      else if (session?.managed!==true || session.conflict || session.unverified) read.label = '未知 · 归属待核实'
+      else if (['starting','running'].includes(session.status) && !session.sessionId)
+        read.label = '等待会话 ID'
+      else read.label = Object.hasOwn(labels,session.status) ? labels[session.status] : '未知'
+    }
+    supervisorDisplay(project,read.label)
+  },error => {
+    if (read !== supervisorRead || !workspaceActive || !connected) return
+    read.label = (transportTimeout(error) ? '核实超时' : '未能核实')+' · 可刷新'
+    supervisorDisplay(project,read.label)
+  }).finally(() => {read.waiting=false})
+}
+
+function readWorkbench(method, params) {
+  if (method==='snapshot.summary' || method==='snapshot.delta') noteSyncRead()
+  return api.call(method,params)
 }
 
 function updateApprovalCount(count) {
@@ -488,30 +637,35 @@ function updateApprovalCount(count) {
   if (!pill) {
     pill = el('span','0','ao-count')
     pill.id = 'topbar-approval-count'
-    pill.dataset.tone = 'amber'
+    pill.dataset.tone = 'accent'
     approvals.replaceChildren(globalThis.AOBatonIcons.icon('bell'),pill)
   }
-  pill.hidden = !count
-  pill.textContent = count > 99 ? '99+' : String(count)
+  for (const badge of [pill,$('nav-inbox-count')]) {
+    if (!badge) continue
+    badge.hidden = !count
+    badge.textContent = count > 99 ? '99+' : String(count)
+  }
   approvals.classList.toggle('attention',count > 0)
-  approvals.setAttribute('aria-label','待你审批 · '+count)
+  approvals.setAttribute('aria-label','待我处理 · '+count)
   $('active-project-alert').hidden = !count
 }
 
-function useSummary(summary) {
+function useSummary(summary,attention) {
   snapshot = {...summary,profiles:summary.profiles ?? [],plugins:summary.plugins ?? [],
     events:summary.recentEvents.map(event => ({...event,message:event.message ?? event.messagePreview}))}
   snapshotFull = false
   $('active-project-name').textContent = summary.project.name
   $('active-project-name').title = summary.project.path
   const pending = summary.pendingRequests.filter(request => request && request.answerable !== false && !request.expired)
-  updateApprovalCount(pending.length)
+  updateApprovalCount(attention ?? pending.length)
   setConnection()
+  syncSupervisorStatus(summary)
   render()
 }
 
 function refreshError(error) {
   setConnection(error)
+  if (workspace?.modern) syncSupervisorStatus(snapshot)
   render()
 }
 
@@ -532,6 +686,7 @@ async function refreshClassic(force = false, {requireClassic = false} = {}) {
   }
   const op = (async () => {
     try {
+      noteSyncRead()
       const result = await api.call('snapshot')
       if (!allowed()) {
         if (force && !requireClassic) throw Error('项目已切换')
@@ -569,6 +724,7 @@ async function freshAfterWrite() {
 async function perform(fn, success, onError = notify) {
   if (busy) return false
   const scope = projectGeneration
+  invalidateWorktreePanel()
   busy = true
   render()
   try {
@@ -591,15 +747,118 @@ function field(name,tag = 'input',value = '') {
   control.value = value
   return {wrap, control}
 }
-function openDialog(title, nodes, submit, action, danger = false, {requireReadback = false} = {}) {
+let settingsTab, settingsDirty = false, settingsEpoch = 0, copyTimer, copyRequest = 0
+const tabs = $('settings-tabs')
+function canLeaveSettings() {
+  return !busy && (!settingsTab || !settingsDirty || confirm('有未保存的设置，确定放弃改动吗？'))
+}
+function leaveSettings(next) {
+  if (!canLeaveSettings()) return
+  settingsTab = undefined
+  settingsEpoch++
+  $('dialog').close()
+  next?.()
+}
+async function openSettings(tab) {
+  if (!connected || !workspace?.modern || !canLeaveSettings()) return
+  const epoch = ++settingsEpoch, scope = projectGeneration
+  if (!$('dialog').open || !settingsTab) {
+    try { await refreshClassic(true) }
+    catch (error) { if (scope === projectGeneration) notify(error.message); return }
+  }
+  if (scope !== projectGeneration || epoch !== settingsEpoch || !fullSnapshot || !connected) return
+  settingsTab = tab
+  settingsDirty = false
+  if (tab === 'settings') projectSettings(true)
+  else if (tab === 'plugins') plugins()
+  else {
+    const ctx = panelContext()
+    boardProfiles.openProfiles({...ctx,onProfilesList() {
+      if (epoch === settingsEpoch && settingsTab === tab && scope === projectGeneration) settingsDirty = false
+    },openDialog(...args) {
+      if (epoch === settingsEpoch && settingsTab === tab && scope === projectGeneration) ctx.openDialog(...args)
+    }})
+  }
+}
+for (const tab of tabs?.querySelectorAll('button') ?? []) {
+  tab.onclick = () => {
+    if (!settingsTab || !$('dialog').open || tab.dataset.action !== settingsTab) void openSettings(tab.dataset.action)
+  }
+  tab.onkeydown = event => {
+    if (!['ArrowUp','ArrowDown'].includes(event.key)) return
+    event.preventDefault()
+    const next = event.key === 'ArrowUp' ? tab.previousElementSibling || tabs.lastElementChild :
+      tab.nextElementSibling || tabs.firstElementChild
+    next.focus()
+    next.click()
+  }
+}
+for (const type of ['input','change']) $('fields').addEventListener(type,() => {
+  if (settingsTab) settingsDirty = true
+})
+$('dialog').addEventListener('close',() => {
+  if ($('dialog').open) return
+  settingsTab = undefined
+  settingsDirty = false
+  settingsEpoch++
+})
+$('dialog').addEventListener('click',event => {
+  if (settingsTab && event.target === $('dialog')) leaveSettings()
+})
+
+async function copyGuide(project,build) {
+  const scope = projectGeneration, request = ++copyRequest
+  let text
+  try { text = build(project) } catch (error) { return notify(error.message) }
+  const label = $('topbar-open-supervisor-label')
+  clearTimeout(copyTimer)
+  label.textContent = '复制主控启动指令'
+  try {
+    if (await api.copyText(text) === false) throw Error()
+    if (scope !== projectGeneration || request !== copyRequest) return
+    label.textContent = '✓ 已复制 6 行'
+    copyTimer = setTimeout(() => { label.textContent = '复制主控启动指令' },1500)
+  } catch {
+    if (scope !== projectGeneration || request !== copyRequest) return
+    const area = el('textarea')
+    area.readOnly = true
+    area.rows = 14
+    area.value = text
+    area.setAttribute('aria-label','主控启动指令')
+    openDialog('剪贴板不可用，请手动复制',[area])
+    area.select()
+  }
+}
+
+function openDialog(title, nodes, submit, action, danger = false, {requireReadback = false, successMessage} = {}) {
+  if (title !== '项目与安全' && title !== '插件与费用' && !nodes[0]?.classList?.contains?.('profiles-manager'))
+    settingsTab = undefined
+  if (tabs) {
+    tabs.hidden = !settingsTab
+    $('dialog').classList.toggle('unified-settings',Boolean(settingsTab))
+    for (const tab of tabs.querySelectorAll('button')) {
+      const selected = tab.dataset.action === settingsTab
+      tab.setAttribute('aria-selected',String(selected))
+      tab.tabIndex = selected ? 0 : -1
+    }
+    if (settingsTab) {
+      $('fields').setAttribute('role','tabpanel')
+      $('fields').setAttribute('aria-labelledby',tabs.querySelector('[aria-selected="true"]').id)
+      $('fields').scrollTop = 0
+    } else {
+      $('fields').removeAttribute('role')
+      $('fields').removeAttribute('aria-labelledby')
+    }
+  }
   activeModal = title
   modalAction = action
+  modalSuccessMessage = successMessage
   modalRequiresReadback = requireReadback
   $('dialog-title').textContent = title
   $('dialog').classList.toggle('wide', /^(任务依赖图|项目架构|项目文档|项目里程碑|开发里程碑|验收与集成|执行配置与角色|编辑执行配置|编辑角色提示词|编辑路由规则|编辑工单|执行对比|项目总控|运行交接|外部 AI 咨询|工作树清单|Watchdog 运行诊断|保存为共享预设|选用共享预设)/.test(title))
   $('fields').replaceChildren(...nodes)
   $('form-error').hidden = true
-  const buttons = [button(action ? '取消' : '完成', () => $('dialog').close())]
+  const buttons = [button(action ? '取消' : '完成', () => settingsTab ? leaveSettings() : $('dialog').close())]
   if (action) {
     const b = el('button',submit,danger ? 'danger' : 'primary')
     b.type = 'submit'
@@ -617,27 +876,61 @@ function showFormError(message) {
   $('form-error').hidden = false
 }
 async function reviewTask(task) {
-  let review
+  let review, detail, assurance
+  const scope = projectGeneration
+  const {reviewCandidate} = await import('./views/workbench-view.js')
+  if (scope !== projectGeneration || !workspaceActive) return
   const ok = await perform(async () => {
-    review = await checkedLongCall('task.review',{id:task.id,...(Number.isSafeInteger(task.revision)?{expectedRevision:task.revision}:{})})
+    ;[review,detail,assurance] = await Promise.all([
+      checkedLongCall('task.review',{id:task.id,...(Number.isSafeInteger(task.revision)?{expectedRevision:task.revision}:{})}),
+      api.call('snapshot.taskDetail',{id:task.id}).catch(()=>null),
+      api.call('assurance.state',{id:task.id}).catch(()=>null)])
     if(review?.stale===true)throw Error('工单或执行已变化，请刷新后查看差异')
     if (review?.revision == null || review.revision === '') throw Error('未收到验收版本，请重新查看差异')
   })
   if (!ok) return
-  const expectedRevision = review.taskRevision ?? task.revision
-  const target = {id:task.id,revision:review.revision,
-    ...(review.runId != null ? {expectedRunId:review.runId} : {}),
-    ...(Number.isSafeInteger(expectedRevision) ? {expectedRevision} : {})}
-  const summary = field('验收说明','textarea')
-  const verify = () => writeTarget('task.verify',{...target,summary:summary.control.value.trim(),passed:true})
-  const verified = button('登记复核通过',async () => {
-    if (await perform(verify,'已记录复核结果',showFormError)) $('dialog').close()
+  const slot = longOperationSlot('task.accept',task.id)
+  // This bridge has no atomic record-only operation: task.verify can also call accept.
+  const verified = el('button','仅登记复核通过')
+  verified.type = 'button'
+  verified.disabled = true
+  verified.title = '当前接口不能保证只登记，不会发送复核请求。'
+  const reason = el('p',null,'subtle')
+  const merge = el('button','验收并合入本地目标')
+  merge.type = 'button'
+  merge.disabled = true
+  const prior = rememberedOperation(slot)
+  const receipt = el('p',null,'subtle')
+  receipt.setAttribute('role','status')
+  const lookup = prior?.method === 'task.accept' && button('核对上次验收回执',async()=>{
+    const current = () => scope === projectGeneration && workspaceActive && $('dialog').open && lookup.isConnected
+    if (!current() || lookup.disabled || !connected) return
+    lookup.disabled = true
+    try {
+      const read = await api.call('operation.status',{requestId:prior.requestId})
+      if (!current()) return
+      if (read?.requestId !== prior.requestId || read.method !== prior.method || read.taskId !== task.id)
+        receipt.textContent = '未能核对上次验收回执；未重新提交。'
+      else if (read.state === 'succeeded')
+        receipt.textContent = '上次验收请求已成功；请另行核对实际合入结果。未重新提交。'
+      else if (read.state === 'rejected' || read.state === 'recorded')
+        receipt.textContent = '上次验收未确认成功。'+(read.reason || '')+' 未重新提交。'
+      else receipt.textContent = '正在核对合入结果；未重新提交。'
+    } catch {if (current()) receipt.textContent = '回执暂不可用；未重新提交。'}
+    finally {if (current()) lookup.disabled = false}
   })
   openDialog('验收任务', [el('h3',task.title), el('p','版本 · ' + review.revision,'subtle mono'),
     el('pre',review.diff || '本次差异为空'),
     ...(review.truncated?[el('p','差异预览已截断；请在工作树核对完整差异。','subtle')]:[]),
-    summary.wrap,verified], '通过验收',
-    () => writeTarget('task.accept',{...target,summary:summary.control.value.trim()}))
+    verified,merge,el('p',verified.title,'subtle'),reason,...(lookup?[lookup,receipt]:[])])
+  refreshReviewControls = () => {
+    if (!verified.isConnected || !$('dialog').open) {refreshReviewControls = undefined;return}
+    const why = connected ? reviewCandidate(snapshot?.project,taskById(task.id),
+      snapshot?.runs.find(run=>run.taskId===task.id),detail,assurance,review).reason : '连接待核实'
+    const text='当前仅展示候选：'+why
+    if (reason.textContent !== text) reason.textContent = text
+  }
+  refreshReviewControls()
 }
 function executionProfileSelect(label) {
   const choice = field(label,'select')
@@ -701,7 +994,7 @@ function openRelayDialog(task, run) {
     await writeTarget('task.dispatch',{id:task.id,profileId:choice.control.value,expectedRevision,expectedRunId:run.id})
   })
 }
-function projectSettings() {
+function projectSettings(unified = false) {
   if (!snapshot) return notify('等待项目连接')
   const scope = projectGeneration
   if (!fullSnapshot) return withFullSnapshot(scope,projectSettings)
@@ -723,13 +1016,65 @@ function projectSettings() {
     showPanel(boardRuntime.openPolicy)
   })
   const versions=el('p','桌面看板 '+(snapshot.project.desktopVersion||'较早版本')+' · 项目服务 '+(snapshot.project.serviceVersion||'较早版本'),'subtle')
+  if (unified) {
+    const ctx = panelContext()
+    const basic = el('section')
+    basic.append(profile.wrap,concurrency.wrap,permission.wrap,versions)
+    const runtime = el('section')
+    let savePolicy
+    if (ctx.snapshot.project.policy && window.boardRuntime) {
+      boardRuntime.openPolicy({...ctx,openDialog(_title,fields,_submit,save) {
+        runtime.append(el('h3','运行与额度策略'),...fields)
+        savePolicy = save
+      }})
+    }
+    const history = el('details')
+    history.append(el('summary','历史绑定与凭据'),button('管理绑定',() => leaveSettings(bind)),
+      button('查看主控历史与凭据',() => leaveSettings(() => showPanel(boardSupervisor.openSupervisor))))
+    let basicDirty = false, policyDirty = false
+    for (const type of ['input','change']) {
+      basic.addEventListener(type,() => { basicDirty = true })
+      runtime.addEventListener(type,() => { policyDirty = true })
+    }
+    openDialog('项目与安全',[basic,runtime,history],'保存',async () => {
+      if (basicDirty) {
+        await ctx.call('project.settings',{defaultProfileId:profile.control.value,
+          concurrency:Number(concurrency.control.value),permissionMode:permission.control.value})
+        basicDirty = false
+      }
+      if (policyDirty) {
+        await savePolicy()
+        policyDirty = false
+      }
+    })
+    return
+  }
   openDialog('项目设置',[profile.wrap,concurrency.wrap,permission.wrap,
     el('p','共享预设只在显式保存时写入本机位置；选用后成为当前项目的独立配置，仍受项目权限上限约束。','subtle'),shared,policy,versions],'保存',() => api.call('project.settings',{
     defaultProfileId:profile.control.value,concurrency:Number(concurrency.control.value),permissionMode:permission.control.value
   }))
 }
+function supportsTaskMergeGate(version) {
+  const match = typeof version === 'string' && /^(\d+)\.(\d+)\.\d+$/.exec(version)
+  return !!match && (Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 1))
+}
 function createTask() {
   const title = field('任务标题'), prompt = field('任务说明','textarea'), acceptance = field('验收条件','textarea'), profile = executionProfileSelect('执行配置')
+  const merge = field('单工单合入限制','select'), holdReason = field('暂缓合入原因（可选）')
+  merge.control.add(new Option('默认按项目策略','project'))
+  merge.control.add(new Option('需人工确认后再合入','manual'))
+  merge.control.add(new Option('暂不自动合入','hold'))
+  holdReason.control.required = false
+  holdReason.control.maxLength = 500
+  function showHoldReason() {
+    const show = merge.control.value === 'hold'
+    // Keep the optional field out of the tab sequence and payload unless held.
+    holdReason.wrap.classList.toggle('field',show)
+    holdReason.wrap.hidden = !show
+    holdReason.control.disabled = !show
+  }
+  merge.control.addEventListener('change',showHoldReason)
+  showHoldReason()
   const reason = el('p','使用项目默认配置','subtle')
   reason.setAttribute('aria-live','polite')
   let manual = false, version = 0, timer
@@ -760,9 +1105,37 @@ function createTask() {
   }
   if (!snapshot.tasks.length) checks.append(el('span','暂无可选依赖','subtle'))
   if (!snapshot.profiles.length) profile.control.add(new Option('暂无执行配置',''))
-  openDialog('新建任务',[title.wrap,prompt.wrap,acceptance.wrap,profile.wrap,reason,checks],'创建任务', () =>
-    api.call('task.create',{title:title.control.value.trim(),prompt:prompt.control.value.trim(),acceptance:acceptance.control.value.trim(),
-      ...(manual ? {profileId:profile.control.value} : {}),dependencies:[...checks.querySelectorAll(':checked')].map(n => n.value)}))
+  const scope = projectGeneration
+  let submitted, confirmedNotice
+  openDialog('新建任务',[title.wrap,prompt.wrap,acceptance.wrap,profile.wrap,reason,merge.wrap,holdReason.wrap,checks],'创建任务',async () => {
+    if (!submitted) {
+      const restriction = merge.control.value
+      const manualAcceptance = restriction === 'manual', mergeHold = restriction === 'hold'
+      const rawReason = holdReason.control.value
+      if (restriction !== 'project' && !manualAcceptance && !mergeHold) throw Error('请选择有效的单工单合入限制')
+      if ((manualAcceptance || mergeHold) && !supportsTaskMergeGate(snapshot?.project?.serviceVersion)) {
+        throw Error('当前服务未确认支持单工单合入限制，未创建任务。请关闭旧服务、升级并重新连接。')
+      }
+      if (mergeHold && (rawReason.length > 500 || /[\x00-\x1f\x7f-\x9f]/.test(rawReason)))
+        throw Error('暂缓合入原因须为 500 字以内且不含控制字符')
+      const result = await api.call('task.create',{title:title.control.value.trim(),prompt:prompt.control.value.trim(),acceptance:acceptance.control.value.trim(),
+        ...(manual ? {profileId:profile.control.value} : {}),dependencies:[...checks.querySelectorAll(':checked')].map(n => n.value),
+        ...(manualAcceptance ? {manualAcceptance:true} : {}),
+        ...(mergeHold ? {mergeHold:true,...(rawReason.trim() ? {reason:rawReason.trim()} : {})} : {})})
+      if (scope !== projectGeneration || (!manualAcceptance && !mergeHold)) return
+      submitted = {id:result?.id,manualAcceptance,mergeHold}
+      for (const control of [title.control,prompt.control,acceptance.control,profile.control,merge.control,holdReason.control,
+        ...checks.querySelectorAll('input')]) control.disabled = true
+      $('dialog-actions').querySelector('button[type="submit"]').textContent = '重新核对限制'
+    }
+    const {id,manualAcceptance,mergeHold} = submitted
+    let gate
+    try { if (typeof id === 'string' && id) gate = (await api.call('task.details',{id}))?.mergeGate } catch {}
+    if (scope !== projectGeneration) return
+    if (!id || gate?.id !== id || gate.automatic !== false || gate.manualAcceptance !== manualAcceptance || gate.mergeHold !== mergeHold)
+      throw Error('建单请求已返回，但未核实合入限制。请先查阅现有工单，不要重复建单或派发。')
+    confirmedNotice = manualAcceptance ? '任务已创建，已确认需人工验收后再合入' : '任务已创建，已确认暂不自动合入'
+  },false,{successMessage:() => confirmedNotice})
   recommend()
 }
 function bind() {
@@ -791,21 +1164,37 @@ function bind() {
     await writeTarget('project.bind',pending)
   }, false, {requireReadback:true})
 }
-const bridgeHealth = {ok:'正常', no_record:'无会话费用记录', missing_service:'未发现费用服务', timeout:'读取超时', invalid_response:'费用数据无效',
-  service_unavailable:'服务不可用', read_failed:'读取失败', unsupported_method:'未提供查询接口', busy:'正在读取其他会话'}
+const bridgeHealth = new Map(Object.entries({ok:'正常', no_record:'无会话费用记录', missing_service:'未配置费用服务', timeout:'读取超时',
+  invalid_response:'费用数据无效', service_unavailable:'费用服务暂不可用', unavailable:'费用桥未就绪', read_failed:'费用读取失败',
+  unsupported_method:'未提供查询接口', busy:'正在读取其他会话'}))
+// The DSH adapter emits these public explanations. Other providers may include
+// paths or credentials in a free-form diagnostic; textContent alone does not redact them.
+const publicBridgeMessages = new Set(['DSH 费用桥尚未就绪，核心 SDK 可继续使用。','DSH 费用桥连接不可用，本轮费用未测。',
+  'DSH 费用桥准备失败，已使用核心 SDK。','无法清理临时桥接 overlay。'])
 const amountText = value => Number.isFinite(value?.amount) && value.currency ? value.amount + ' ' + value.currency : null
 function costPanels() {
   const bridge = snapshot.bridge, panels = []
-  const section = el('article',null,'plugin')
-  section.append(el('h3','实际费用与额度'))
-  const rows = [['费用桥',bridge ? (bridgeHealth[bridge.health] || bridge.health || '未知') : '未检测到报告'],
-    ['桥接会话费用',amountText(bridge?.cost) || '未知'],['账户余额',amountText(bridge?.balance) || '未知']]
+  const section = el('article',null,'plugin ao-insp-card')
+  section.append(el('h3','实际费用与额度','ao-insp-card__copy'))
+  const health = bridge?.health
+  const rows = [['费用桥',bridge ? bridgeHealth.get(health) ?? '未知' : '未检测到报告']]
+  if (typeof health === 'string' && health && health !== 'ok' && health !== 'no_record') {
+    rows.push(['影响说明',health === 'missing_service'
+      ? '未配置费用服务（missing_service），未采集到的费用与余额为未知，不影响任务执行。'
+      : '费用桥未能确认本轮读数；未采集到的费用与余额为未知，不影响任务执行。若持续出现，请检查费用桥配置。'])
+    if (typeof bridge.message === 'string' && bridge.message.trim()) {
+      rows.push(['费用桥诊断',publicBridgeMessages.has(bridge.message) ? bridge.message : '已收到其他诊断，原文已隐藏。'])
+    }
+  }
+  rows.push(['桥接会话费用',amountText(bridge?.cost) || '未知'],['账户余额',amountText(bridge?.balance) || '未知'])
   if (bridge?.cost) rows.push(['计费会话',bridge.cost.sessionId],['费用来源',bridge.cost.source])
   if (amountText(bridge?.balance)) {
     rows.push(['余额来源',bridge.balance.source],['余额更新时间',clock(bridge.balance.fetchedAt)])
   }
   if (bridge?.observedAt) rows.push(['采集时间',clock(bridge.observedAt)])
-  section.append(facts(rows))
+  const details = facts(rows)
+  details.classList.add('ao-insp-kv')
+  section.append(details)
   panels.push(section)
   const usage = snapshot.usage || {}, quota = snapshot.quota || {}
   for (const id of new Set([...Object.keys(usage),...Object.keys(quota)])) {
@@ -900,14 +1289,24 @@ async function showQuotaNotice() {
     }
   } catch {checkedQuotaNotices.delete(run.id)}
 }
-function panelContext() {
+function panelContext(liveAssurance = false) {
   const scope = projectGeneration
+  const cleanupScope = cleanupGeneration
   const current = () => scope === projectGeneration && workspaceActive
   const guard = fn => (...args) => {if (current()) return fn(...args)}
-  return {get snapshot(){return current() && fullSnapshot ? fullSnapshot : undefined},
+  return {get snapshot(){return current() ? (liveAssurance && workspace?.modern ? snapshot : fullSnapshot) : undefined},
+    get connected(){return current() && connected},
+    cleanupCurrent:node=>current() && cleanupScope===cleanupGeneration && connected && !busy && node.isConnected && $('dialog').open,
+    ...(liveAssurance ? {openDelivery:guard(reviewTask),
+      ...(typeof api.copyText === 'function' ? {copyText:guard(text=>api.copyText(text))} : {})} : {}),
     openDialog:guard(openDialog),notify:guard(notify),selectTask:guard(selectTask),
     async refresh() {
       if (!current()) return
+      if (liveAssurance && workspace?.modern) {
+        await workspace.refreshAfterWrite()
+        if (!current() || !connected) throw Error('未能核实最新工单状态')
+        return snapshot
+      }
       const fresh = await refreshClassic(true)
       if (scope !== projectGeneration || !workspaceActive) return
       if (workspace?.modern) void workspace.refresh()
@@ -953,13 +1352,14 @@ function withFullSnapshot(scope,open) {
 function showPanel(open,...args) {
   if(!snapshot || !connected) return notify('等待项目连接')
   const scope = projectGeneration
-  if (!fullSnapshot) return withFullSnapshot(scope,() => showPanel(open,...args))
-  const ctx = panelContext()
+  const liveAssurance = open === window.boardAssurance?.openAssurance
+  if (!fullSnapshot && !(liveAssurance && workspace?.modern)) return withFullSnapshot(scope,() => showPanel(open,...args))
+  const ctx = panelContext(liveAssurance)
   Promise.resolve().then(()=> {
     if (scope !== projectGeneration || !workspaceActive) return
     const panel = open(ctx,...args)
     if (open === window.boardSupervisor?.openSupervisor && panel) {
-      // Only pass the current project path and the existing clipboard callback to the shared entry.
+      // Share the current project facts; no task or session history is sent to the clipboard.
       const current = () => scope === projectGeneration && workspaceActive && panel.isConnected && $('dialog').open
       return import('./views/workbench-view.js').then(({createExternalSupervisorGuide}) => {
         if (!current()) return
@@ -967,7 +1367,7 @@ function showPanel(open,...args) {
           if (!current()) throw Error('项目已切换')
           return api.copyText(text)
         } : undefined
-        panel.before(createExternalSupervisorGuide(document, ctx.snapshot?.project?.path, copy))
+        panel.before(createExternalSupervisorGuide(document, ctx.snapshot?.project?.path, copy, {project:snapshot?.project,getProject:()=>current()&&connected?snapshot?.project:null}))
       })
     }
     return panel
@@ -986,9 +1386,9 @@ function openSidebarAction(actionId) {
     'supervisor-panel': () => showPanel(boardSupervisor.openSupervisor),
     documents: () => showPanel(boardDocuments.openDocuments),
     advisor: () => showPanel(boardAdvisor.openAdvisor),
-    profiles: () => showPanel(boardProfiles.openProfiles),
-    settings: projectSettings,
-    plugins: plugins,
+    profiles: () => openSettings('profiles'),
+    settings: () => openSettings('settings'),
+    plugins: () => openSettings('plugins'),
   }
   handlers[actionId]?.()
 }
@@ -1019,7 +1419,7 @@ $('profiles').onclick = () => showPanel(boardProfiles.openProfiles)
 $('runtime-policy').onclick = () => showPanel(boardRuntime.openPolicy)
 $('cost-budget').onclick = () => showPanel(ctx=>boardCostBudget.openCostBudget(ctx,selected?{taskId:selected}:{}))
 $('dependencies').onclick = openDependencyGraph
-$('settings').onclick = projectSettings
+$('settings').onclick = () => projectSettings()
 $('review-only').onclick = () => {
   $('review-only').setAttribute('aria-pressed', String(taskFilter.toggle()))
   queueKey = undefined
@@ -1034,11 +1434,12 @@ $('open-supervisor').onclick = () => {
 }
 $('cancel-drain').onclick = () => perform(() => api.call('shutdown.cancel'), '已恢复派发')
 $('new-window').onclick = () => perform(() => api.newWindow())
-document.querySelector('[data-dismiss]').onclick = () => { if (!busy) $('dialog').close() }
-$('dialog').addEventListener('cancel',event => { if (busy) event.preventDefault() })
+document.querySelector('[data-dismiss]').onclick = () => { if (!busy) settingsTab ? leaveSettings() : $('dialog').close() }
+$('dialog').addEventListener('cancel',event => { if (!canLeaveSettings()) event.preventDefault() })
 $('form').onsubmit = async event => {
   event.preventDefault()
   if (!modalAction || busy) return
+  invalidateWorktreePanel()
   busy = true
   const scope = projectGeneration
   const buttons = [...$('form').querySelectorAll('button')]
@@ -1050,9 +1451,17 @@ $('form').onsubmit = async event => {
     if (scope !== projectGeneration) return
     if (modalRequiresReadback && !connected) throw Error('绑定请求已确认，回读失败。可重试原请求')
     $('dialog').close()
-    notify('操作已提交')
+    notify(modalSuccessMessage?.() ?? '操作已提交')
   } catch (error) {
-    if (scope === projectGeneration) showFormError(error.message)
+    if (scope === projectGeneration) {
+      if (transportTimeout(error) || transportDisconnect(error)) {
+        const message = error.message ?? ''
+        const id = message.match(/操作 ID[：:]\s*([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})(?![\da-f-])/i)?.[1]
+        const previous = /未发送新请求/.test(message) ? '未发送新请求。'
+          : /服务端可能仍在处理/.test(message) ? '服务端可能仍在处理。' : ''
+        showFormError(previous + (id ? '操作 ID：'+id+'。' : '') + '操作结果未确认。请先刷新核对实际状态，勿盲目重投。')
+      } else showFormError(error.message)
+    }
   } finally {
     if (scope === projectGeneration) {
       busy = false
@@ -1074,10 +1483,17 @@ async function setWorkbenchActive(active) {
   if (!active) {
     clearTimeout(legacyTimer)
     workspace?.reset()
+    settingsTab = undefined
+    settingsEpoch++
+    clearTimeout(copyTimer)
+    if ($('topbar-open-supervisor-label')) $('topbar-open-supervisor-label').textContent = '复制主控启动指令'
     snapshot = selected = selectedRun = inFlight = undefined
     snapshotFull = false
     fullSnapshot = undefined
     connected = busy = false
+    syncIssue = null
+    syncPaused = false
+    supervisorRead = null
     detailKey = queueKey = pluginKey = dependencyKey = undefined
     if ($('dialog').open) $('dialog').close()
     $('fields').replaceChildren()
@@ -1109,6 +1525,8 @@ async function setWorkbenchActive(active) {
     render()
     return
   }
+  syncState = ''
+  renderSync('connecting')
   // The legacy preload has no project lifecycle API.
   if (!window.projects) {
     if ($('workbench')) $('workbench').dataset.legacy = 'true'
@@ -1120,17 +1538,19 @@ async function setWorkbenchActive(active) {
     if (!workspace) {
       const {createM11Workspace} = await import('./m11-workspace.js')
       if (!workspaceActive || scope !== projectGeneration) return
-      workspace = createM11Workspace({call:(method,params)=>api.call(method,params),
+      workspace = createM11Workspace({call:readWorkbench,
         onSummary:useSummary,onError:refreshError,onRecovered:()=>{
           setConnection()
+          syncSupervisorStatus(snapshot,true)
           syncConnectionControls()
         },onLegacy:pollLegacy,onClassic:refreshClassic,
         onOpenHistory:id=>showHistory({id}),onCreateTask:createTask,
-        onSidebarAction:openSidebarAction,onOpenPanel:openWorkbenchPanel,
-        onOpenSupervisor:project=>{
+        onSidebarAction:openSidebarAction,onOpenPanel:openWorkbenchPanel,onCopyGuide:copyGuide,
+        onOpenSupervisor:(project,link)=>{
           const target=project ?? snapshot?.project
           if(!target)return
           openSupervisorTarget({expectedBindingRevision:target.supervisor?.revision ?? 0,
+            ...(target.supervisor?.threadId == null ? {expectedExternalThreadId:link.slice('codex://threads/'.length)} : {}),
             expectedControlRevision:target.supervisorControlRevision}).catch(error=>notify(error.message))
         }})
     }
@@ -1140,5 +1560,8 @@ async function setWorkbenchActive(active) {
   }
 }
 
+$('m11-refresh')?.addEventListener('click',() => {
+  if (workspace?.modern) syncSupervisorStatus(snapshot,true)
+})
 document.addEventListener('ao:workbench',event => void setWorkbenchActive(event.detail))
 render()

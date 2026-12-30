@@ -83,6 +83,7 @@ function fixture(policy) {
     },
     async call(method, params) {
       calls.push({method, params})
+      if (method === 'snapshot.summary') return {project:{policy:calls.at(-2).params}}
       return params
     }
   }
@@ -139,6 +140,26 @@ test('运行策略可保存项目 Git 隔离策略，旧策略默认独立工作
   })
 })
 
+test('交付策略不把旧 autoMerge 当成手工限制，也不通过旧桥覆盖新设置', async () => {
+  for (const [policy, label, legacy] of [
+    [{autoMerge:true},'关闭旧选项不会阻止其他验收路径写入',true],
+    [{manualAcceptance:true,autoMerge:true},'项目要求手工验收',false],
+    [{manualAcceptance:false,autoMerge:false},'项目默认自动合入本地目标',false],
+    [{autoMerge:undefined},'交付方式未知',false]
+  ]) {
+    const {api,ctx,calls} = fixture(policy)
+    api.openPolicy(ctx)
+    assert.ok(ctx.dialog.fields.some(row => textOf(row).includes(label)))
+    const box=ctx.dialog.fields.find(row=>textOf(row).includes('登记复核通过后按条件自动合入'))
+    assert.equal(!!box,legacy)
+    if (legacy) {const input=walk(box).find(n=>n.tagName==='input'); assert.equal(input.checked,true);input.checked=false}
+    await ctx.dialog.action()
+    assert.equal(Object.hasOwn(calls[0].params,'manualAcceptance'),false)
+    assert.equal(Object.hasOwn(calls[0].params,'autoMerge'),legacy)
+    if (legacy) assert.equal(calls[0].params.autoMerge,false)
+  }
+})
+
 test('运行策略保留项目已保存的共享只读策略', () => {
   const {api, ctx} = fixture({isolation: 'shared-readonly'})
   api.openPolicy(ctx)
@@ -171,4 +192,55 @@ test('额度窗口收到过期暂停回执时刷新并保留窗口', async () =>
   assert.equal(window.open, true)
   assert.equal(notices.includes('工单已暂停'), false)
   assert.match(ctx.dialog.fields.filter(node => !node.hidden).map(textOf).join(''), /未执行.*工单已变化/)
+})
+test('严格主控绑定仅在服务支持且用户更改后发送',async () => {
+  for (const value of [undefined,false,true]) {
+    const {api,ctx,calls} = fixture({strictSupervisorBinding:value})
+    api.openPolicy(ctx)
+    const input = inputAfter(ctx.dialog.fields,'严格主控绑定')
+    assert.equal(input.disabled,value === undefined)
+    assert.equal(input.checked,value === true)
+    await ctx.dialog.action()
+    assert.ok(!Object.hasOwn(calls[0].params,'strictSupervisorBinding'))
+    input.checked = !value
+    await ctx.dialog.action()
+    assert.equal(calls[1].params.strictSupervisorBinding,value === undefined ? undefined : !value)
+  }
+})
+
+test('IPC 未透传严格绑定时不能误报成功',async () => {
+  const {api,ctx} = fixture({strictSupervisorBinding:false})
+  ctx.call = async () => ctx.snapshot
+  api.openPolicy(ctx)
+  inputAfter(ctx.dialog.fields,'严格主控绑定').checked = true
+  await assert.rejects(ctx.dialog.action(),/严格主控绑定未生效/)
+})
+
+test('严格主控绑定经真实 IPC 白名单校验、保存并回读核实',async () => {
+  const {checkedCommand} = await import('./bridge.mjs')
+  const {api,ctx} = fixture({strictSupervisorBinding:false})
+  let persisted = false
+  const sent = []
+  ctx.call = async (method,params) => {
+    const checked = checkedCommand(method,structuredClone(params))
+    sent.push({method,params:checked})
+    if (method === 'policy.save') {
+      if (Object.hasOwn(checked,'strictSupervisorBinding')) persisted = checked.strictSupervisorBinding
+      return true
+    }
+    if (method === 'snapshot.summary') return {project:{policy:{strictSupervisorBinding:persisted}}}
+    throw Error('意外调用 '+method)
+  }
+  api.openPolicy(ctx)
+  await ctx.dialog.action()
+  assert.equal(Object.hasOwn(sent[0].params,'strictSupervisorBinding'),false)
+  assert.equal(sent.length,1)
+
+  inputAfter(ctx.dialog.fields,'严格主控绑定').checked = true
+  await ctx.dialog.action()
+  assert.equal(sent[1].method,'policy.save')
+  assert.equal(sent[1].params.strictSupervisorBinding,true)
+  assert.equal(sent[1].params.expectedRevision,3)
+  assert.equal(sent[2].method,'snapshot.summary')
+  assert.equal(persisted,true)
 })

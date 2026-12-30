@@ -1,4 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { createConnection } from 'node:net'
 import { access, realpath } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path'
@@ -190,11 +192,179 @@ export function appServerArgs(bin: string, prefix: string[] = [], platform: Node
   return [...prefix, 'app-server', '--stdio', ...winOverride]
 }
 
+// A PID snapshot loses orphaned tools when the server exits during interrupt.
+// Launch suspended, before any user code can run, in a private non-breakaway job.
+// The helper owns the only job handle. The stop pipe is independent of RPC.
+const jobHost = String.raw`
+$ErrorActionPreference = 'Stop'
+$modules = $env:PSModulePath
+$env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')
+try {
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.IO.Pipes;
+using System.Threading;
+using System.Runtime.InteropServices;
+public static class CodexJob {
+  [StructLayout(LayoutKind.Sequential)] struct Startup {
+    public int size; public IntPtr reserved,desktop,title;
+    public int x,y,w,h,cx,cy,fill,flags; public short show,cb;
+    public IntPtr extra,input,output,error;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct ProcessInfo {
+    public IntPtr process,thread; public int pid,tid;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct Accounting {
+    public long user,kernel,periodUser,periodKernel;
+    public uint faults,total,active,terminated;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct Limits {
+    public long a,b; public uint flags; public UIntPtr c,d; public uint e;
+    public UIntPtr f; public uint g,h;
+    public ulong i,j,k,l,m,n; public UIntPtr o,p,q,r;
+  }
+  [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr a, IntPtr b);
+  [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job,int n,ref Limits p,int len);
+  [DllImport("kernel32.dll")] static extern bool QueryInformationJobObject(IntPtr job,int n,out Accounting p,int len,IntPtr unused);
+  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
+  [DllImport("kernel32.dll")] static extern bool TerminateJobObject(IntPtr job,uint code);
+  [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process,uint code);
+  [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);
+  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr process,uint ms);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
+  static extern bool CreateProcess(string file,System.Text.StringBuilder command,IntPtr pa,IntPtr ta,
+    bool inherit,uint flags,IntPtr env,string cwd,ref Startup startup,out ProcessInfo info);
+  public static int Run(string bin,string command,string control) {
+    var stop = new NamedPipeServerStream(control,PipeDirection.In,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous);
+    var stopping = stop.BeginWaitForConnection(null,null);
+    IntPtr job = CreateJobObject(IntPtr.Zero,IntPtr.Zero);
+    Limits limits = new Limits(); limits.flags = 0x2000; // KILL_ON_JOB_CLOSE
+    if (job == IntPtr.Zero || !SetInformationJobObject(job,9,ref limits,Marshal.SizeOf(limits))) return 43;
+    var pipe = new AnonymousPipeServerStream(PipeDirection.Out,HandleInheritability.Inheritable);
+    Startup s = new Startup();
+    s.size = Marshal.SizeOf(s); s.flags = 0x100;
+    s.input = pipe.ClientSafePipeHandle.DangerousGetHandle();
+    s.output = GetStdHandle(-11); s.error = GetStdHandle(-12);
+    ProcessInfo child;
+    if (!CreateProcess(bin,new System.Text.StringBuilder(command),IntPtr.Zero,IntPtr.Zero,true,
+        0x08000004,IntPtr.Zero,null,ref s,out child)) return 43;
+    if (!AssignProcessToJobObject(job,child.process)) {
+      TerminateProcess(child.process,1);
+      return WaitForSingleObject(child.process,2000)==0 ? 43 : 44;
+    }
+    pipe.DisposeLocalCopyOfClientHandle();
+    var eof = new ManualResetEvent(false);
+    var pump = new Thread(delegate() {
+      try { Console.OpenStandardInput().CopyTo(pipe); }
+      catch (IOException) {}
+      finally { pipe.Dispose(); eof.Set(); }
+    });
+    pump.IsBackground = true;
+    pump.Start();
+    if (ResumeThread(child.thread) != uint.MaxValue) {
+      while (!stopping.IsCompleted && !eof.WaitOne(25) && WaitForSingleObject(child.process,0)==258) {}
+      if (!stopping.IsCompleted) WaitForSingleObject(child.process,150);
+    }
+    TerminateJobObject(job,1);
+    Accounting counts;
+    while (QueryInformationJobObject(job,1,out counts,Marshal.SizeOf(typeof(Accounting)),IntPtr.Zero)) {
+      if (counts.active==0) return 42;
+      Thread.Sleep(50);
+    }
+    return 44;
+  }
+}
+'@
+} catch { exit 43 }
+$env:PSModulePath = $modules
+$bin = $env:AO_JOB_BIN
+$command = $env:AO_JOB_COMMAND
+$control = $env:AO_JOB_CONTROL
+$env:AO_JOB_CONTROL = $null
+$env:AO_JOB_BIN = $null
+$env:AO_JOB_COMMAND = $null
+exit ([CodexJob]::Run($bin,$command,$control))
+`
+
+function windowsHost(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, control: string) {
+  const quote = (arg: string) => '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"'
+  const command = [bin,...args].map(quote).join(' ')
+  // Keep executable paths and arguments out of PowerShell source.
+  return spawn(join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'),
+    ['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(jobHost,'utf16le').toString('base64')],
+    { cwd, env:{...env, AO_JOB_BIN:bin, AO_JOB_COMMAND:command, AO_JOB_CONTROL:control}, windowsHide:true, stdio:['pipe','pipe','ignore'] })
+}
+
+// Unlike a Windows Job, a POSIX process group cannot contain setsid() tools.
+// Remember descendants before interrupt can orphan them. Never signal a PID
+// from a snapshot: it may have been recycled by the time we shut down.
+async function observeTree(root: number, known: Set<number>) {
+  const {stdout} = await execute('/bin/ps', ['-A','-o','pid=,ppid=,pgid='], {timeout:750, maxBuffer:4194304})
+  const rows = stdout.trim().split('\n').map(line => line.trim().split(/\s+/).map(Number))
+  if (!rows.some(([pid]) => pid === process.pid) ||
+      rows.some(row => row.length !== 3 || !row.every(Number.isInteger))) throw Error('Incomplete POSIX process list')
+  const children = new Map<number,number[]>()
+  const queue = [root,...known]
+  for (const [pid,parent,group] of rows) {
+    if (group === root && pid !== root) queue.push(pid)
+    if (!children.has(parent)) children.set(parent,[])
+    children.get(parent)!.push(pid)
+  }
+  const seen = new Set<number>()
+  for (const pid of queue) {
+    if (seen.has(pid)) continue
+    seen.add(pid)
+    if (pid !== root) known.add(pid)
+    queue.push(...(children.get(pid) ?? []))
+  }
+  return rows.some(([pid,parent,group]) => pid === root && parent === process.pid && group === root)
+}
+
+function gone(pid: number) {
+  try { process.kill(pid,0); return false }
+  catch (error: any) { return error.code === 'ESRCH' }
+}
+
+export async function drainPosixGroup(pid: number, descendants: Set<number>, observed: boolean | undefined,
+  child: Pick<ReturnType<typeof spawn>, 'exitCode' | 'signalCode'>, endInput: () => void,
+  io = { observe: observeTree, gone, kill: process.kill }) {
+  const owned = await io.observe(pid,descendants).catch(() => false)
+  endInput()
+  await new Promise(resolve => setTimeout(resolve, 150))
+  // An earlier snapshot can identify writers to wait for, never authorize a
+  // signal. A missing leader breaks continuity even if the PGID reappears.
+  const current = await io.observe(pid,descendants).catch(() => false)
+  if (owned && current && child.exitCode === null && child.signalCode === null) {
+    try { io.kill(-pid, 'SIGKILL') } catch { /* verify independently */ }
+  }
+  while (!io.gone(-pid) || ![...descendants].every(io.gone)) {
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  return observed || owned
+}
+
+export async function confirmStop(stopped: Promise<void>, report: (message: string) => void, timeout = 4000) {
+  // Core maps *any* rejection after abort to cancelled. Retain the session lease
+  // and wait for positive evidence even after the diagnostic deadline.
+  const timer = setTimeout(() => {
+    try { report('Codex stopping：仍未确认进程树停止，请保留工作树与会话，核实本轮进程退出后再重试。') }
+    catch { /* A telemetry failure cannot authorize releasing the lease. */ }
+  }, timeout)
+  try { await stopped }
+  catch { await new Promise<never>(() => {}) } // losing the observer cannot prove exit
+  finally { clearTimeout(timer) }
+}
+
 export async function connect(profile: Profile, cwd: string, receive: (packet: Packet) => void, prefix: string[] = [],
   classifyError: (error: Json, method: string) => Error = rpcErrorWithoutContext) {
   const bin = await executable('codex', profile.bin)
-  const child = spawn(bin, appServerArgs(bin, prefix), {
-    cwd, env: environment(profile), detached: !windows, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
+  const args = appServerArgs(bin, prefix)
+  const env = environment(profile)
+  const control = 'ao-stop-' + randomUUID()
+  const child = windows ? windowsHost(bin,args,cwd,env,control) : spawn(bin, args, {
+    cwd, env, detached: true, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
   })
   const pending = new Map<number, { method: string, resolve: (v: Json) => void, reject: (e: Error) => void }>()
   let failure: Error | undefined
@@ -209,9 +379,14 @@ export async function connect(profile: Profile, cwd: string, receive: (packet: P
     pending.clear()
     rejectEnded(error)
   }
-  const closed = new Promise<void>(done => child.once('close', () => done()))
+  const closed = new Promise<void>(done => child.once('close', code => {
+    // 42 = job drained, 43 = no server started. Unknown helper death is not proof.
+    if (!windows || !child.pid || code === 42 || code === 43) done()
+  }))
   child.on('error', () => fail(new Error('Cannot start Codex app-server')))
-  child.on('exit', () => fail(new Error('Codex app-server exited')))
+  child.on('exit', code => fail(new Error(windows && code === 43
+    ? 'Cannot start Codex app-server in a private Windows job. Check PowerShell Add-Type and job permissions.'
+    : 'Codex app-server exited')))
   child.stdin.on('error', () => fail(new Error('Codex input closed')))
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   lines.on('close', () => fail(new Error('Codex output closed')))
@@ -229,9 +404,15 @@ export async function connect(profile: Profile, cwd: string, receive: (packet: P
   })
   function write(packet: Packet) {
     if (failure) throw failure
-    child.stdin.write(JSON.stringify(packet) + '\n')
+    return child.stdin.write(JSON.stringify(packet) + '\n')
   }
+  const descendants = new Set<number>()
+  let observation: Promise<boolean> | undefined
   async function request(method: string, params: Json) {
+    if (!windows && child.pid && method === 'turn/interrupt') {
+      observation = observeTree(child.pid,descendants).catch(() => false)
+      await observation
+    }
     const id = ++counter
     const timer = setTimeout(() => pending.get(id)?.reject(new Error('Codex timed out on ' + method)), 30000)
     try {
@@ -246,17 +427,32 @@ export async function connect(profile: Profile, cwd: string, receive: (packet: P
     write({ method: 'initialized', params: {} })
     return result
   }
-  async function close() {
+  function signalJob() {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+    // Connecting alone signals teardown. Abort can precede Add-Type / pipe creation.
+    const socket = createConnection('\\\\.\\pipe\\' + control)
+    socket.once('connect', () => socket.destroy())
+    socket.once('error', () => setTimeout(signalJob, 100).unref())
+  }
+  async function drain(report: (message: string) => void, signal?: AbortSignal) {
     const pid = child.pid
-    if (pid && windows && child.exitCode === null && child.signalCode === null) {
-      const taskkill = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
-      try { await execute(taskkill, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }) }
-      catch { if (child.exitCode === null && child.signalCode === null) child.kill() }
-    } else if (pid && !windows) {
-      try { process.kill(-pid, 'SIGKILL') } catch (e: any) { if (e.code !== 'ESRCH') throw e }
-    }
-    child.stdin.destroy()
+    if (windows) signalJob()
+    if (pid && !windows) {
+      const tracked = await drainPosixGroup(pid,descendants,await observation,child,() => child.stdin.end())
+      await closed
+      if (observation || signal?.aborted) {
+        if (!tracked) throw Error('Missing pre-interrupt process evidence')
+        try { report('POSIX 已核实原进程组与已知子孙退出。无 cgroup，无法排除采样前已脱组并被重新托管的进程。') }
+        catch { /* Reporting cannot change the observed scope. */ }
+      }
+      return
+    } else child.stdin.end()
     await closed
+  }
+  let closing: Promise<void> | undefined
+  function close(report: (message: string) => void = () => {}, signal?: AbortSignal) {
+    return closing ??= confirmStop(drain(report,signal), message => report(windows ? message :
+      message + ' POSIX 无 cgroup，仅能核实进程组与已知子孙，请检查脱组进程。'))
   }
   return { initialize, request, write, close, ended, pid: child.pid }
 }

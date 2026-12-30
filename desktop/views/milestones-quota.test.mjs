@@ -8,6 +8,7 @@ import { loadMilestones } from '../../src/milestones.ts'
 import { buildSnapshotSummary } from '../../src/snapshot-summary.ts'
 import { createMilestonesView } from './milestones-view.js'
 import { createQuotaView } from './quota-view.js'
+import { viewCommand } from '../bridge.mjs'
 
 class Element {
   constructor(doc,tag) {
@@ -91,7 +92,7 @@ function milestones() {
       taskIds:i===8?['T-verified']:[],tasks:i===8?[{id:'T-verified',title:'核验工单',status:'done'}]:[],
       acceptance:i<9?{source:'evidence',result:'verified',commits:[fullSha]}:{source:'plan'}}
   })
-  return {path:'docs/开发计划.md',currentId:'M10',stages,
+  return {ownership:{status:'managed'},path:'docs/开发计划.md',currentId:'M10',stages,
     counts:{total:11,accepted:9,inProgress:1,pendingAcceptance:0,notStarted:1,remaining:2},updatedAt:future}
 }
 
@@ -153,6 +154,37 @@ function report(options = {}) {
     issues:unreported ? [{code:'unreported_usage',message:'PRIVATE_PROVIDER_STRING'}] : [],
     enforcement:{checkpoint:'before-dispatch'},corrupt}
 }
+
+
+test('费用桥只补充本轮读数说明，不改原有的预算、额度及告警，并跟随最新项目快照',async () => {
+  const host = mount(), base = summary()
+  const view = createQuotaView({container:host,call:method=>method==='snapshot.summary'?base:report({amount:12})})
+  await view.ready
+  const notes = () => byClass(host,'gov-issue-note').map(node=>node.textContent).filter(copy=>copy.includes('不影响任务执行'))
+  const levels = () => byClass(host,'gov-meter-card').map(node=>node.dataset.level)
+  const initial = levels(), alerts = () => find(host,node=>node.getAttribute('role')==='alert').length
+  let seq = base.highWaterSeq
+  for (const [health,expected] of [['missing_service','未配置费用服务'],...['timeout','service_unavailable','unavailable',
+    'read_failed','unsupported_method','invalid_response','busy'].map(h=>[h,'费用桥暂不可用']),
+    ['constructor','状态未识别'],['<img src=x>opaque-private','状态未识别']]) {
+    view.setSummary({...base,highWaterSeq:++seq,bridge:{health,message:'opaque-private'}})
+    const note=one(notes())
+    assert.ok(note.includes(expected) && note.includes('费用与余额为未知'))
+    assert.deepEqual(levels(),initial); assert.equal(alerts(),0)
+    assert.doesNotMatch(host.textContent,/opaque-private|\x3cimg|预算硬截断/)
+    assert.equal(tagName(host,'img').length,0)
+  }
+  for(const bridge of [null,{},[],{health:[]},'broken',{health:'ok'},{health:'no_record'}]) {
+    view.setSummary({...base,highWaterSeq:++seq,bridge})
+    assert.deepEqual(notes(),[]); assert.deepEqual(levels(),initial)
+  }
+  view.setSummary({...base,highWaterSeq:++seq,bridge:{health:'timeout'}})
+  view.setSummary({...base,highWaterSeq:seq-1})
+  assert.equal(notes().length,1,'较旧序号不能清除已知说明')
+  view.setSummary(summary({project:'p2',seq:0}))
+  assert.deepEqual(notes(),[],'切换项目不能沿用上一项目的费用诊断')
+  view.destroy()
+})
 
 test('milestones uses actual state shape and accepted/current/pending hierarchy',async () => {
   const host = mount(), calls = []
@@ -218,14 +250,14 @@ test('repository without structured evidence keeps plan distinctions, does not i
   assert.match(host.textContent,/缺少结构化验收证据|未登记独立实测或审计依据/)
   assert.equal(byClass(host,'gov-sha-chip').length,0)
   view.setSummary({project:{id:'old'},epoch:'old',highWaterSeq:0})
-  assert.match(host.textContent,/验收进度未知/)
+  assert.match(host.textContent,/计划归属未知/)
   assert.doesNotMatch(host.textContent,/0 \/ 0/)
   view.destroy()
 })
 test('plan-only loadMilestones acceptance remains unknown and is excluded from the verified numerator',async t => {
   const root = milestoneProject(t,[['M01','已验收']])
   assert.equal(existsSync(join(root,'docs','milestone-acceptance.json')),false)
-  const model = loadMilestones(root)
+  const model = {...loadMilestones(root),ownership:{status:'managed'}}
   assert.equal(model.counts.accepted,1,'legacy backend count still reflects the plan claim')
   assert.deepEqual(model.stages[0].acceptance,{source:'plan'})
   const host = mount()
@@ -256,7 +288,7 @@ test('real structured receipts keep 9/11 formally accepted and leave other plan 
   const receipts = Object.fromEntries(stages.slice(0,9).map(([id],i) => [id,{taskIds:[tasks[i].id],commits:[sha]}]))
   writeFileSync(join(root,'docs','milestone-acceptance.json'),
     JSON.stringify({version:1,targetBranch:'main',milestones:receipts}),'utf8')
-  const model = loadMilestones(root,tasks)
+  const model = {...loadMilestones(root,tasks),ownership:{status:'managed'}}
   assert.equal(model.counts.accepted,9)
   assert.deepEqual(model.stages.slice(0,9).map(stage => stage.acceptance),
     Array(9).fill({source:'evidence',result:'verified',commits:[sha]}))
@@ -270,7 +302,7 @@ test('real structured receipts keep 9/11 formally accepted and leave other plan 
   assert.match(one(find(host,el => el.getAttribute('role') === 'tabpanel')).textContent,/目标分支提交已核验/)
   const plan = join(root,'docs','开发计划.md')
   writeFileSync(plan,readFileSync(plan,'utf8').replace('## 里程碑进度','## 里程碑进度\n\n### v1'))
-  const grouped = loadMilestones(root,tasks)
+  const grouped = {...loadMilestones(root,tasks),ownership:{status:'managed'}}
   assert.equal(grouped.groups[0].counts.accepted,0)
   assert.equal(grouped.groups[0].verifiedCount,9)
   view.setSummary({...summary(),milestones:grouped})
@@ -452,6 +484,8 @@ test('multiple profiles sharing one Harness adapter deduplicate into a single su
       {id:'codex-git',name:'DO_NOT_SHOW_3',adapter:'codex'},
       {id:'dsh-main',name:'DO_NOT_SHOW_4',adapter:'dsh'},
       {id:'dsh-api',name:'DO_NOT_SHOW_5',adapter:'dsh'},
+      {id:'agy-helium-high',name:'DO_NOT_SHOW_6',adapter:'acp'},
+      {id:'agy-neon-high',name:'DO_NOT_SHOW_7',adapter:'acp'},
     ],
     quota:{
       'codex-review':{limitId:'codex',primary:{usedPercent:35,resetsAt:unixReset},secondary:{usedPercent:18,resetsAt:unixReset}},
@@ -461,9 +495,10 @@ test('multiple profiles sharing one Harness adapter deduplicate into a single su
   const view=createQuotaView({container:host,call:method=>method==='snapshot.summary'?base:report()})
   await view.ready
   const sub=one(find(host,el=>el.getAttribute('aria-label')==='订阅窗口额度'))
-  assert.equal(byClass(sub,'gov-meter-card').length,2)
+  assert.equal(byClass(sub,'gov-meter-card').length,3)
   assert.match(sub.textContent,/Codex CLI.*覆盖 3 个配置/)
   assert.match(sub.textContent,/DSH \/ DeepSeek.*覆盖 2 个配置/)
+  assert.match(sub.textContent,/Antigravity \/ ACP.*覆盖 2 个配置/)
   assert.match(sub.textContent,/缓存命中率：75%/)
   assert.doesNotMatch(sub.textContent,/DO_NOT_SHOW_/)
   view.destroy()
@@ -471,7 +506,7 @@ test('multiple profiles sharing one Harness adapter deduplicate into a single su
 
 test('版本首屏折叠历史，跨组键盘只走可见 canonical 阶段，计划与结构化核验分列',async () => {
   const host = mount()
-  const model = {currentId:'M12',groups:[
+  const model = {ownership:{status:'managed'},currentId:'M12',groups:[
     {id:'v1',stageIds:['M01','M11'],defaultCollapsed:true,counts:{accepted:1},verifiedCount:0},
     {id:'v1.1',stageIds:['M12','M13'],defaultCollapsed:false,hasCurrent:true,counts:{accepted:0},verifiedCount:1},
   ],stages:[
@@ -510,5 +545,282 @@ test('版本首屏折叠历史，跨组键盘只走可见 canonical 阶段，计
   view.setSummary(narrow)
   view.setSummary({...narrow,project:{path:'other'}})
   assert.equal(selected(host).dataset.msId,'M12')
+  view.destroy()
+})
+
+
+test('ownership controls refresh and snapshot before stage/group access; revoked access drops detail, not a new-plan guide',async () => {
+  const host = mount(), view = createMilestonesView({container:host,call:()=>milestones()})
+  await view.ready
+  await tab(host,'M09').fire('click')
+  for (const [status, expected] of [
+    ['external_unapproved',/等待用途确认.*仅参考.*只读展示.*复制指定内容.*授权维护指定内容.*下一步/],
+    ['recovery_required',/恢复隔离.*暂停维护和新建.*原件备份/], ['reference_only',/仅参考.*不自动解析展示.*不改写/],
+    ['absent',/暂无里程碑计划.*主控可自动创建/], ['future',/归属未知.*已隐藏计划/],
+  ]) {
+    const model = {ownership:{status,message:'<img src=x>诊断回执'}}
+    for (const key of ['stages','groups','currentId','path']) Object.defineProperty(model,key,{get(){throw Error('blocked '+key)}})
+    view.setSummary({milestones:model})
+    assert.match(host.textContent,expected)
+    assert.equal(tagName(host,'img').length,0)
+    assert.equal(find(host,el => el.dataset.msId || el.getAttribute('role') === 'tabpanel').length,0)
+    assert.doesNotMatch(host.textContent,/已验收|已核验|T-verified|阶段 M09/)
+    assert.equal(tagName(host,'button').some(el=>el.textContent.includes('复制里程碑')),status==='absent')
+    if (['external_unapproved','recovery_required'].includes(status)) assert.match(host.textContent,/\x3cimg src=x>诊断回执/)
+    if (status==='recovery_required') assert.equal(one(find(host,el=>el.getAttribute('role')==='alert')).dataset.ownership,status)
+    const fresh = mount(), freshView = createMilestonesView({container:fresh,call:()=>model})
+    await freshView.ready
+    assert.match(fresh.textContent,expected)
+    freshView.destroy()
+  }
+  view.destroy()
+})
+
+test('四种展示授权不扩展写权；空授权范围不建议向原文粘贴模板，清单变更不产生绿灯',async () => {
+  const host=mount(), model={stages:[{id:'M16',displayId:'M4',planStatus:'已验收',status:'待验收',
+    acceptance:{source:'evidence',result:'manifest-change',commits:[fullSha]}}]}
+  const view = createMilestonesView({container:host,call:()=>model})
+  await view.ready
+  for (const [status,expected] of [
+    ['managed',/调度自建.*维护调度自建条目/], ['readonly_display',/只读展示.*不可改写原文/],
+    ['copy_to_managed',/调度自管副本.*不改写外部原文/], ['managed_sections',/指定条目授权维护.*其他部分不可改写/],
+  ]) {
+    view.setSummary({milestones:{...model,ownership:{status}}})
+    assert.match(host.textContent,expected)
+    assert.match(host.textContent,/计划已验收 1\/1/)
+    assert.match(tab(host,'M16').textContent,/M4（M16）/)
+    assert.notEqual(tab(host,'M16').dataset.msState,'accepted')
+    const detail = one(byClass(host,'gov-ms-detail'))
+    assert.match(detail.textContent,/计划状态 · 已验收.*登记提交修改了验收清单/)
+    assert.equal(find(host,el=>el.dataset.evidenceState==='verified' || el.dataset.status==='done').length,0)
+    assert.doesNotMatch(detail.textContent,/目标分支提交已核验|登记的可达提交/)
+    view.setSummary({milestones:{ownership:{status},stages:[]}})
+    assert.match(host.textContent,/获准范围内暂无可展示/)
+    assert.equal(tagName(host,'button').some(el=>el.textContent.includes('模板')),false)
+  }
+  view.destroy()
+})
+
+
+test('modern keeps stale results only for ordinary transport failure, not explicit partial ownership or delayed wider reply',async()=>{
+  const host=mount()
+  let result = {...milestones(),ownership:{status:'managed'}}
+  let release
+  const view=createMilestonesView({container:host,call:()=>typeof result==='function' ? result() : result})
+  await view.ready
+  result=()=>{throw Error('temporary connection outage')}
+  await view.refresh()
+  assert.match(host.textContent,/保留上次结果/)
+  assert.equal(tab(host,'M09').dataset.msState,'accepted')
+  result={ownership:{status:'readonly_display'},get groups(){assert.fail('must not inspect stage groups')}}
+  await view.refresh()
+  assert.match(host.textContent,/只读展示.*未收到获准范围的阶段数据/)
+  assert.equal(find(host,el=>el.dataset.msId).length,0)
+  result=()=>new Promise(resolve=>{release=resolve})
+  const pending=view.refresh()
+  await flush()
+  view.setSummary({milestones:{ownership:{status:'recovery_required'}}})
+  release(milestones())
+  await pending
+  assert.match(host.textContent,/恢复隔离/)
+  assert.doesNotMatch(host.textContent,/阶段 M09|已核验/)
+  view.destroy()
+})
+
+test('M19-04：四区按明确计划条目、真实关联工单拆分，普通工单进度不等于机器核验',async()=>{
+  const host=mount(), chosen=[]
+  const stage={id:'M12',status:'进行中',title:'首阶段',evidence:'条件 A；条件 B\n条件 C',
+    remaining:'修订下一项;[x] 显式完成；剩余二；剩余三；剩余四',taskIds:['A','B','missing','A'],
+    tasks:[{id:'A',status:'done',title:'完工记录'},{id:'missing',title:'',status:''}]}
+  const model={ownership:{status:'managed'},stages:[stage],currentId:'M12'}
+  const view=createMilestonesView({container:host,call:()=>model,onSelectTask:id=>chosen.push(id)})
+  await view.ready
+  view.setSummary({milestones:model,tasks:[{id:'B',status:'review',title:'等待验收'},{id:'unrelated',status:'done',title:'无关工单'}]})
+  const grid=one(byClass(host,'gov-ms-business')), [goals,remaining,done,active]=grid.childNodes
+  assert.equal(tagName(goals,'li').length,3)
+  assert.match(one(byClass(host,'gov-ms-work-summary')).textContent,/1\/2 已完成.*未经核验.*1 待验收.*1 个登记 ID/)
+  assert.doesNotMatch(grid.textContent,/无关工单/)
+  assert.match(done.textContent,/完工记录.*显式完成/);assert.doesNotMatch(remaining.textContent,/显式完成/)
+  await one(find(active,n=>n.dataset.taskId==='B')).fire('click');assert.deepEqual(chosen,['B'])
+  const more=one(tagName(remaining,'button'))
+  assert.equal(tagName(remaining,'li')[3].hidden,true);await more.fire('click')
+  assert.equal(more.getAttribute('aria-expanded'),'true');assert.equal(tagName(remaining,'li')[3].hidden,false)
+  const body=one(byClass(host,'gov-ms-verification__body')), toggle=one(tagName(one(byClass(host,'gov-ms-verification__bar')),'button'))
+  assert.equal(body.hidden,true);await toggle.fire('click');assert.equal(body.hidden,false)
+  assert.match(body.textContent,/目标分支提交核验/)
+  view.setSummary({milestones:{...model,stages:[{...stage,taskIds:[],tasks:[],status:'已验收'}]}})
+  assert.match(one(byClass(host,'gov-ms-work-summary')).textContent,/尚未关联工单（不估算进度）/)
+  assert.equal(tagName(host,'progress').length,0)
+  assert.equal(one(byClass(host,'gov-ms-verification__body')).hidden,false)
+  assert.match(one(byClass(host,'gov-ms-verification__bar')).textContent,/计划已标完成，但尚无通过的机器核验/)
+  view.destroy()
+})
+
+test('M19-04 真实 Chrome 双主题：业务四区优先、披露按钮可用、文本无遮挡', {skip:!process.env.AO_TEST_BROWSER,timeout:60000},async t=>{
+  const {createServer}=await import('node:http'), {execFile}=await import('node:child_process')
+  const {promisify}=await import('node:util')
+  async function check() {
+    const {createM11Workspace}=await import('/m11-workspace.js')
+    const q=s=>document.querySelector(s)
+    const stage={id:'M12',displayId:'M1',versionGroup:'v1.1',status:'进行中',title:'里程碑布局',
+      evidence:'可读性；兼容性',remaining:'补充说明；检查集成；测量对比度；确认导出；[x] 完成首版',
+      tasks:[{id:'T-A',title:'待办工单',status:'review'},{id:'T-B',title:'已交付',status:'done'}]}
+    const history=Array.from({length:11},(_,i)=>({id:'M'+String(i+1).padStart(2,'0'),status:'已验收'}))
+    const upcoming=Array.from({length:4},(_,i)=>({id:'M'+(13+i),displayId:'M'+(2+i),status:'待开始'}))
+    const approved={currentId:stage.id,stages:[...history,stage,...upcoming],ownership:{status:'managed'},
+      groups:[{id:'v1',defaultCollapsed:true,stageIds:history.map(r=>r.id)},
+        {id:'v1.1',hasCurrent:true,stageIds:[stage.id,...upcoming.map(r=>r.id)]}]}
+    let model=approved, seq=0, deltas=0, milestoneReads=0, project='fixture-project', epoch='fixture:e1'
+    const errors=[]
+    const host=createM11Workspace({onSummary:()=>{},onError:e=>errors.push(e.message),onLegacy:()=>{},
+      scheduler:{setTimeout:()=>1,clearTimeout:()=>{}},call:async(method,params)=>{
+        if(method==='snapshot.summary')return {version:1,epoch,highWaterSeq:0,project:{path:project},
+          tasks:[],runs:[],recentEvents:[],pendingRequests:[],counts:{}}
+        if(method==='snapshot.delta'){
+          if(params.cursor.seq!==seq || params.cursor.epoch!==epoch)throw Error('fixture cursor mismatch')
+          deltas++;seq++
+          return {mode:'delta',epoch,fromSeq:seq-1,highWaterSeq:seq,counts:{},
+            changedTasks:[],removedTaskIds:[],changedRuns:[],removedRunIds:[],pendingRequests:[],
+            newEvents:[{seq,type:'usage',data:{outputTokens:1}}],recentEventOrder:[seq]}
+        }
+        if(method==='milestones.state'){milestoneReads++;return model}
+        throw Error('意外调用 '+method)
+      }})
+    q('#workbench').hidden=false
+    q('#baton-project-topbar').hidden=false
+    await host.start()
+    await host.select('milestones')
+    q('#m11-stage').scrollTop=0
+    const sections=[...document.querySelectorAll('.gov-ms-business > section')].map(e=>e.getBoundingClientRect())
+    const bar=q('.gov-ms-verification__bar')
+    const grid=q('.gov-ms-business').getBoundingClientRect()
+    const cols=sections[0].top===sections[1].top && sections[2].top===sections[3].top && sections[0].right<=sections[1].left && sections[0].bottom<=sections[2].top
+    const ahead=grid.bottom<=bar.getBoundingClientRect().top
+    const scrollport=q('#m11-stage').getBoundingClientRect()
+    const visible=r=>r.top>=scrollport.top && r.bottom<=scrollport.bottom
+    const firstItems=[...document.querySelectorAll('.gov-ms-business > section:nth-child(-n+2) li:first-child')]
+    const firstFold=firstItems.length===2 && firstItems.every(n=>visible(n.getBoundingClientRect()))
+    const openTabs=[...document.querySelectorAll('#m11-stage [role="tab"]')]
+    const versioned=openTabs.length===5 && openTabs[0].dataset.msId==='M12' && openTabs[0].tabIndex===0 &&
+      q('.gov-ms-version[data-ms-version="v1"]').getAttribute('aria-expanded')==='false'
+    const toggle=bar.querySelector('button'), closed=toggle.getAttribute('aria-expanded')==='false'
+    toggle.click();const open=toggle.getAttribute('aria-expanded')==='true' && !q('.gov-ms-verification__body').hidden
+    const samples=[]
+    function sample(){
+      for(const node of document.querySelectorAll('.gov-ms-business *, .gov-ms-work-summary *, .gov-ms-verification__bar *')){
+        if(![...node.childNodes].some(n=>n.nodeType===3&&n.textContent.trim()))continue
+        const rect=node.getBoundingClientRect();if(!rect.width || !rect.height)continue
+        const rgba=css=>css.match(/[\d.]+/g).map(Number)
+        const blend=(fg,bg)=>fg.slice(0,3).map((v,i)=>v*(fg[3]??1)+bg[i]*(1-(fg[3]??1)))
+        const luminance=rgb=>{const [r,g,b]=rgb.map(x=>{const v=x/255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4});return .2126*r+.7152*g+.0722*b}
+        const layers=[]
+        for(let cur=node;cur;cur=cur.parentElement)layers.push(rgba(getComputedStyle(cur).backgroundColor))
+        const bg=layers.reduceRight((back,layer)=>blend(layer,back),[255,255,255])
+        const a=luminance(blend(rgba(getComputedStyle(node).color),bg)),b=luminance(bg)
+        samples.push([(Math.max(a,b)+.05)/(Math.min(a,b)+.05),node.textContent.slice(0,30)])
+      }
+    }
+    sample()
+    const verify=()=>q('.gov-ms-verification__bar button')
+    const remaining=()=>q('.gov-ms-business section:nth-child(2) button')
+    remaining().click()
+    verify().focus()
+    const before=milestoneReads, from=deltas
+    await host.refresh({automatic:true})
+    const deltaKeeps=milestoneReads===before+1 && deltas===from+1 && document.activeElement===verify() &&
+      verify().getAttribute('aria-expanded')==='true' && remaining().getAttribute('aria-expanded')==='true' &&
+      !q('.gov-ms-business section:nth-child(2) li:nth-child(4)').hidden
+    remaining().focus()
+    await host.refresh({automatic:true})
+    const remainingFocus=document.activeElement===remaining()
+    model={...approved,ownership:{status:'reference_only'}}
+    await host.refresh({automatic:true})
+    const revoked=!q('.gov-ms-detail') && !q('.gov-ms-business') && !q('.gov-ms-verification__body')
+    model=approved
+    await host.refresh({automatic:true})
+    const restoredDefaults=verify().getAttribute('aria-expanded')==='false' &&
+      remaining().getAttribute('aria-expanded')==='false'
+    model={...approved,stages:[...history,{...stage,status:'已验收'},...upcoming]}
+    await host.refresh({automatic:true})
+    const warning=q('.gov-ms-verification__bar[data-warning]') && verify().getAttribute('aria-expanded')==='true'
+    sample()
+    const stageOverflow=q('#m11-stage').scrollWidth-q('#m11-stage').clientWidth
+    remaining().click()
+    host.reset()
+    project='another-project';epoch='fixture:e2';seq=0
+    const nextStage={...stage,title:'第二项目阶段',evidence:'仅第二项目的目标'}
+    model={...approved,stages:[...history,nextStage,...upcoming]}
+    await host.start()
+    await host.select('milestones')
+    const switched=verify().getAttribute('aria-expanded')==='false' &&
+      remaining().getAttribute('aria-expanded')==='false' && q('.gov-ms-business').textContent.includes('仅第二项目的目标') &&
+      !q('.gov-ms-business').textContent.includes('可读性')
+    if(errors.length)throw Error(errors.join('; '))
+    host.reset()
+    return {viewport:[innerWidth,innerHeight],cols,ahead,closed,open,firstFold,versioned,deltaKeeps,remainingFocus,
+      revoked,restoredDefaults,switched,warning:Boolean(warning),deltas,milestoneReads,count:samples.length,
+      min:Math.min(...samples.map(x=>x[0])),weak:samples.filter(x=>x[0]<4.5),
+      overflow:Math.max(stageOverflow,document.documentElement.scrollWidth-innerWidth),
+      bounds:[grid.left,grid.right,innerWidth],scrollport:[scrollport.top,scrollport.bottom],firstRow:[sections[0].top,sections[0].bottom]}
+  }
+  const server=createServer((req,res)=>{try{
+    const url=new URL(req.url,'http://localhost')
+    if(url.pathname==='/'){
+      // Size the document viewport rather than the OS-specific browser frame.
+      res.setHeader('Content-Type','text/html; charset=utf-8')
+      res.end('<!doctype html><meta charset="utf-8"><iframe width="1024" height="640" style="border:0" src="/scene'+(url.search==='?dark'?'?dark':'?light')+'"></iframe>');return
+    }
+    if(url.pathname==='/scene'){
+      res.setHeader('Content-Type','text/html; charset=utf-8')
+      const html=readFileSync(new URL('../index.html',import.meta.url),'utf8')
+        .replace(/\x3cscript[^>]+>\x3c\/script>/g,'')
+        .replace('data-theme="light"','data-theme="'+(url.search==='?dark'?'dark':'light')+'"')
+        .replace('</head>','<script type="module" src="/scene-run.js"></script></head>')
+      res.end(html);return
+    }
+    if(url.pathname==='/scene-run.js'){
+      res.setHeader('Content-Type','text/javascript; charset=utf-8')
+      res.end('try{parent.document.title=JSON.stringify(await ('+check.toString()+')())}catch(e){parent.document.title=e.message}')
+      return
+    }
+    if(!/^\/(?:views\/)?[\w-]+\.(?:js|css)$/.test(url.pathname)){res.writeHead(404).end();return}
+    const bytes=readFileSync(new URL('..'+url.pathname,import.meta.url))
+    res.setHeader('Content-Type',url.pathname.endsWith('.css')?'text/css':'application/javascript');res.end(bytes)
+  }catch{res.writeHead(404).end()}})
+  await new Promise(r=>server.listen(0,'127.0.0.1',r))
+  try{for(const theme of ['light','dark']){
+    const parent=realpathSync(tmpdir()),profile=mkdtempSync(join(parent,'m90-'))
+    try{
+      const {stdout}=await promisify(execFile)(process.env.AO_TEST_BROWSER,['--headless','--disable-gpu','--disable-extensions','--disable-background-networking','--no-first-run','--disable-sync','--window-size=1280,900','--force-device-scale-factor=1','--user-data-dir='+profile,'--virtual-time-budget=2000','--dump-dom','http://127.0.0.1:'+server.address().port+'/?'+theme],{windowsHide:true,timeout:22000,maxBuffer:4*1024*1024})
+      const title=stdout.match(/<title>(.*?)<\/title>/)?.[1];assert.ok(title?.startsWith('{'),title)
+      const r=JSON.parse(title);t.diagnostic(theme+' '+JSON.stringify(r))
+      assert.deepEqual(r.viewport,[1024,640]);assert.ok(r.cols && r.ahead && r.closed && r.open && r.firstFold && r.versioned && r.deltaKeeps && r.remainingFocus && r.revoked && r.restoredDefaults && r.switched && r.warning && r.min>=4.5 && r.count>10 && r.overflow<=1 && r.bounds[0]>=0 && r.bounds[1]<=r.bounds[2],JSON.stringify(r))
+    }finally{assert.equal(dirname(realpathSync(profile)),parent);rmSync(profile,{recursive:true,force:true,maxRetries:8,retryDelay:100});assert.equal(existsSync(profile),false)}
+  }}finally{server.closeAllConnections();await new Promise(r=>server.close(r))}
+})
+
+test('旧服务窄快照与直接读取都撤下已显示计划且不附带旧正文',async()=>{
+  const host = mount()
+  const {ownership:_,...old} = milestones()
+  old.stages = [{id:'M99',title:'HIDDEN_TITLE_FIXTURE',evidence:'HIDDEN_EVIDENCE_FIXTURE'}]
+  old.path = 'HIDDEN_PATH_FIXTURE'
+  let response = milestones()
+  const view = createMilestonesView({container:host,call:method=>viewCommand(method,response)})
+  await view.ready
+  assert.ok(tab(host,'M10'))
+  const check = () => {
+    assert.equal(find(host,el=>el.getAttribute('role')==='tab').length,0)
+    assert.match(host.textContent,/已隐藏计划正文.*升级/)
+    assert.doesNotMatch(host.textContent,/HIDDEN_|阶段 M10|0 \/ 0|六列/)
+  }
+  view.setSummary(viewCommand('snapshot.summary',{...summary({seq:2}),milestones:old}))
+  check()
+  view.setSummary(summary({seq:3}))
+  assert.ok(tab(host,'M10'))
+  response = old
+  await view.refresh()
+  check()
+  view.setSummary({...summary({seq:4}),milestones:old})
+  check()
   view.destroy()
 })

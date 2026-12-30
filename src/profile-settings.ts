@@ -20,10 +20,16 @@ export function modelTypoWarning(adapter: string, model: string): string | null 
   return null
 }
 
+const isAcpAutoMode=(mode:unknown)=>typeof mode==='string' && mode.trim().toLowerCase()==='auto'
+
 export function publicProfile(profile:any) {
   const result=Object.fromEntries(visible.filter(key=>profile[key]!==undefined).map(key=>[key,profile[key]]))
   const provider=portableProvider(profile.provider)
   if(provider) result.provider=provider
+  if(profile.adapter==='acp' && (isAcpAutoMode(profile.acpMode) || profile.approvalsReviewer==='auto_review')) {
+    result.acpMode='auto'
+    delete result.approvalsReviewer
+  }
   return result
 }
 
@@ -93,6 +99,9 @@ export function saveExecutionProfile(s:Store,registry:Registry,p:any) {
   if(!registry.has(adapter)) throw Error('未知适配器')
   const fields=registry.profileFields(adapter), allowed=new Set([...common,...Object.keys(fields)])
   const profile:any=Object.fromEntries(Object.entries({...old,...p,id,adapter}).filter(([k])=>allowed.has(k)))
+  if(adapter==='acp' && p.approvalsReviewer==='user' && isAcpAutoMode(profile.acpMode) && !isAcpAutoMode(p.acpMode)) {
+    delete profile.acpMode
+  }
   validateProfile(profile,registry)
   if(profile.roleId) effectiveRole(s,profile.roleId)
   profile.revision=revision+1

@@ -1,6 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto'
 import {setTimeout as delay} from 'node:timers/promises'
 import type {Store} from './store.ts'
+import {runtimePolicy, SUPERVISOR_CREDENTIAL_EVER_ISSUED_KEY} from './runtime-policy.ts'
 import {credentialDigest,newSupervisorCredential,matchesSupervisorCredential} from './supervisor-credential.ts'
 import {actionsFor, projectCheckpoint, redactSupervisorText, supervisorCapabilities, supervisorHandoff, supervisorNativeEntry,
   supervisorProfiles, supervisorSummary, supervisorTask} from './supervisor.ts'
@@ -10,7 +11,11 @@ export const SUPERVISOR_CONTROL_OWNED_KEY = 'supervisor.control.owned'
 export const SUPERVISOR_PROJECT_BINDING_KEY = 'supervisor'
 export const SUPERVISOR_CONTROL_OPERATION_PREFIX = 'supervisor.control.request:'
 export const SUPERVISOR_CONTROL_PENDING_MS = 60_000
+export const SUPERVISOR_EXTERNAL_LAST_KEY = 'supervisor.external.last'
+export const SUPERVISOR_CONCURRENT_NOTICE_KEY = 'supervisor.external.concurrentNotice'
+export const SUPERVISOR_CONCURRENT_WINDOW_MS = 10 * 60 * 1000
 const SUPERVISOR_CREDENTIAL_KEY = 'supervisor.authorization.credential'
+const CONCURRENT_NOTICE_MESSAGE = '检测到 10 分钟内有另一外部主控会话写入，请注意避免多窗口同时派单冲突'
 const denied = () => Error('项目总控授权无效或已过期，请在当前绑定代次接手后重试')
 
 const activeRuns = new Set(['starting','running','waiting_user','waiting_input','stopping'])
@@ -20,7 +25,46 @@ const sessionId = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{4,120}$/i.test(value)
 const harnessId = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,79}$/i.test(value)
-const timestamp = () => new Date().toISOString()
+const timestamp = () => new Date(Date.now()).toISOString()
+
+function normalizeExternalSupervisor(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const item = raw as Record<string, unknown>
+  const threadId = sessionId(item.threadId) ? item.threadId : null
+  const harness = harnessId(item.harness) ? item.harness : null
+  const updatedAt = typeof item.updatedAt === 'string' && Number.isFinite(Date.parse(item.updatedAt))
+    ? item.updatedAt : null
+  if (!threadId || !harness || !updatedAt) return null
+  const native = supervisorNativeEntry({sessionId:threadId,profile:{adapter:harness}})
+  const link = typeof native?.link === 'string' && /^(?:codex|https?|dsh):\/\//i.test(native.link)
+    ? native.link : null
+  return {harness,threadId,updatedAt,link}
+}
+
+function normalizeConcurrentNotice(raw: unknown, nowMs = Date.now()) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const item = raw as Record<string, unknown>
+  const previousThreadId = sessionId(item.previousThreadId) ? item.previousThreadId : null
+  const currentThreadId = sessionId(item.currentThreadId) ? item.currentThreadId : null
+  const at = typeof item.at === 'string' ? item.at : null
+  const atMs = at ? Date.parse(at) : Number.NaN
+  if (!previousThreadId || !currentThreadId || !at || !Number.isFinite(atMs)) return null
+  const elapsed = nowMs - atMs
+  if (elapsed < 0 || elapsed > SUPERVISOR_CONCURRENT_WINDOW_MS) return null
+  const harness = harnessId(item.harness) ? item.harness : 'codex'
+  const message = typeof item.message === 'string' && item.message.trim()
+    ? redactSupervisorText(item.message)
+    : CONCURRENT_NOTICE_MESSAGE
+  return {
+    active:true,
+    harness,
+    previousThreadId,
+    currentThreadId,
+    at,
+    windowMs:SUPERVISOR_CONCURRENT_WINDOW_MS,
+    message,
+  }
+}
 const nextId = () => 'S-' + randomUUID()
 const revision = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -157,10 +201,74 @@ export class SupervisorControl {
     return [this.authorizationProject,binding.harness,binding.threadId,binding.revision]
   }
 
+  lastExternalSupervisor() {
+    return normalizeExternalSupervisor(this.store.get(SUPERVISOR_EXTERNAL_LAST_KEY))
+  }
+
+  concurrentNotice(nowMs = Date.now()) {
+    return normalizeConcurrentNotice(this.store.get(SUPERVISOR_CONCURRENT_NOTICE_KEY),nowMs)
+  }
+
+  private isManagedThread(threadId: string) {
+    const binding = this.binding()
+    if ((binding?.source === 'managed' || binding?.source === 'migration') && binding.threadId === threadId) {
+      return true
+    }
+    const current = this.lifecycle().current
+    if (current?.managed === true && (current.nativeSessionId === threadId || current.sessionId === threadId)) {
+      return true
+    }
+    const row = this.store.db.prepare(`SELECT 1 FROM runs r JOIN tasks t ON t.id=r.taskId
+      WHERE t.kind='supervisor'
+        AND (r.formalSessionId=? OR r.sessionId=? OR r.inheritedSessionId=? OR r.candidateSessionId=?)
+      LIMIT 1`).get(threadId,threadId,threadId,threadId)
+    return Boolean(row)
+  }
+
+  private recordExternalSupervisorActivity(codexThreadId: string) {
+    const nowMs = Date.now()
+    const at = new Date(nowMs).toISOString()
+    const next = normalizeExternalSupervisor({harness:'codex',threadId:codexThreadId,updatedAt:at})
+    if (!next) return
+    this.store.transaction(() => {
+      const previous = normalizeExternalSupervisor(this.store.get(SUPERVISOR_EXTERNAL_LAST_KEY))
+      this.store.set(SUPERVISOR_EXTERNAL_LAST_KEY,next)
+      if (previous && previous.threadId !== codexThreadId) {
+        const prevMs = Date.parse(previous.updatedAt)
+        const elapsed = nowMs - prevMs
+        if (Number.isFinite(prevMs) && elapsed >= 0 && elapsed <= SUPERVISOR_CONCURRENT_WINDOW_MS) {
+          const data = {
+            harness:'codex',
+            previousThreadId:previous.threadId,
+            currentThreadId:codexThreadId,
+            at,
+            windowMs:SUPERVISOR_CONCURRENT_WINDOW_MS,
+          }
+          this.store.event('supervisor.concurrent_notice',CONCURRENT_NOTICE_MESSAGE,null,null,data)
+          this.store.set(SUPERVISOR_CONCURRENT_NOTICE_KEY,{
+            active:true,
+            ...data,
+            message:CONCURRENT_NOTICE_MESSAGE,
+          })
+        }
+      }
+    })
+  }
+
   /** A native call stays attached to this binding through asynchronous preparation. */
   authorize(context: unknown) {
     if (!context || typeof context !== 'object' || Array.isArray(context)) throw denied()
     const {codexThreadId,credential} = context as {codexThreadId?: unknown; credential?: unknown}
+    if (credential === undefined && !runtimePolicy(this.store).strictSupervisorBinding) {
+      const relaxedCheck = () => {
+        if (!sessionId(codexThreadId)) throw denied()
+        if (runtimePolicy(this.store).strictSupervisorBinding) throw denied()
+        if (this.isManagedThread(codexThreadId)) throw denied()
+      }
+      relaxedCheck()
+      this.recordExternalSupervisorActivity(codexThreadId as string)
+      return relaxedCheck
+    }
     const original = this.authorizationTarget()
     const check = () => {
       const binding = this.authorizationTarget()
@@ -211,6 +319,7 @@ export class SupervisorControl {
       if (expectedBindingRevision !== binding.revision) throw Error('总控绑定代次已变化，请核对当前绑定')
       const credential = newSupervisorCredential()
       this.store.set(SUPERVISOR_CREDENTIAL_KEY,credentialDigest([...this.credentialScope(binding),credential]))
+      this.store.set(SUPERVISOR_CREDENTIAL_EVER_ISSUED_KEY,true)
       return {bindingRevision:binding.revision,threadId:binding.threadId,harness:binding.harness,credential}
     })
   }
@@ -355,6 +464,10 @@ export class SupervisorControl {
       if (projectBindingRevision(binding) !== this.bindingRevision()) {
         this.rememberFirstBinding(this.binding())
         this.rememberFirstBinding(binding)
+        // 旧库可能只有当前凭据摘要，撤销前保留严格模式的继承依据。
+        const credential = this.store.get(SUPERVISOR_CREDENTIAL_KEY)
+        if (typeof credential === 'string' && credential.length > 0)
+          this.store.set(SUPERVISOR_CREDENTIAL_EVER_ISSUED_KEY,true)
         this.store.set(SUPERVISOR_CREDENTIAL_KEY,null)
       }
       this.store.set(SUPERVISOR_PROJECT_BINDING_KEY,binding)
@@ -684,6 +797,8 @@ export class SupervisorControl {
     if (current) current.actions = actionsFor(current,snapshot)
     const reason = params.reason || (current ? '项目总控：' + current.status : '尚无项目总控会话')
     return {current, bindingRevision:target.bindingRevision,controlRevision:target.controlRevision,
+      lastExternalSupervisor:this.lastExternalSupervisor(),
+      concurrentNotice:this.concurrentNotice(),
       history:state.history.map(item => this.verifiableHistory(item) ? {...item,native:nativeView(item.id,this.native(item))} :
         {...item,unverified:true,native:null,nativeLink:null}),
       summary:supervisorSummary(snapshot,reason),profiles:supervisorProfiles(snapshot),

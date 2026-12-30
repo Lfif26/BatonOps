@@ -46,6 +46,7 @@ async function localCore(t: TestContext) {
     return current.request('project.bind',{threadId,harness:'codex',expectedBindingRevision})
   }
   const changes = () => current.store.db.prepare('SELECT total_changes() AS count').get()?.count
+  await current.request('policy.save',{strictSupervisorBinding:true})
   await bind(A)
   return {root,plugins,core:current,bind,changes}
 }
@@ -350,6 +351,7 @@ test('真实 CLI 的外部绑定授权隔离项目和代次，换绑不取消在
   const {project} = await fixture(t)
   const main = project('main')
   const firstPid = await main.start()
+  await main.rpc('policy.save',{strictSupervisorBinding:true})
   assert.ok((await main.create('Manual CLI with no binding')).id)
   assert.equal((await main.status()).project.supervisor,null)
 

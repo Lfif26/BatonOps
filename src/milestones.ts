@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { guardedPlan, type OwnershipView, type PlanOwnership } from './milestone-ownership.ts'
 import {
   verifyEvidenceCommits, evidenceManifest, evidenceRecord, MILESTONE_EVIDENCE_PATH,
   type MilestoneAcceptance, type MilestoneEvidenceOptions,
@@ -60,6 +61,7 @@ export interface MilestoneVersionGroup {
 }
 
 export interface MilestoneModel {
+  ownership?: OwnershipView
   groups?: MilestoneVersionGroup[]
   path: string
   stages: MilestoneStage[]
@@ -168,7 +170,7 @@ export function countMilestones(stages: MilestoneStage[]): MilestoneCounts {
 }
 
 // 只用于校验 Marked 已识别的 table.raw，不再扫描全文。
-function splitTableRow(line: string): string[] {
+function splitTableRow(line: string, clean = true): string[] {
   const value = text(line).trim()
   const cells: string[] = []
   let start = value.startsWith('|') ? 1 : 0
@@ -176,13 +178,13 @@ function splitTableRow(line: string): string[] {
   for (let index = start; index < value.length; index++) {
     const char = value[index]
     if (char === '|' && !escaped) {
-      cells.push(cleanCell(value.slice(start, index)))
+      cells.push(value.slice(start, index))
       start = index + 1
     }
     escaped = char === '\\' && !escaped
   }
-  if (start < value.length) cells.push(cleanCell(value.slice(start)))
-  return cells
+  if (start < value.length) cells.push(value.slice(start))
+  return clean ? cells.map(cleanCell) : cells
 }
 
 function normaliseHeader(value: string): string {
@@ -398,7 +400,7 @@ function milestoneTable(token: MarkdownToken): MilestoneTable | null {
 }
 
 // 只消费正式小节中的顶层三级标题；其他三级标题终止前一个版本的作用域。
-function parseStages(tokens: MarkdownToken[], currentId: string | null): ParsedMilestonePlan {
+function parseStages(tokens: MarkdownToken[], currentId: string | null, ids?: string[]): ParsedMilestonePlan {
   const versions = new Map<string, {label: string; stages: MilestoneStage[]}>()
   let version: string | undefined
   const stages: MilestoneStage[] = []
@@ -416,7 +418,7 @@ function parseStages(tokens: MarkdownToken[], currentId: string | null): ParsedM
     for (const cells of table.rows) {
       if (isSeparatorRow(cells, 6)) continue
       const stage = stageFromRow(cells, table.columns)
-      if (!stage || seen.has(stage.id)) continue
+      if (!stage || seen.has(stage.id) || (ids && !ids.includes(stage.id))) continue
       seen.add(stage.id)
       if (version) {
         const group = versions.get(version)!
@@ -444,7 +446,7 @@ function parseStages(tokens: MarkdownToken[], currentId: string | null): ParsedM
   return {stages, groups, currentId}
 }
 
-export function parseMilestonePlan(value: unknown): ParsedMilestonePlan {
+export function parseMilestonePlan(value: unknown, ids?: string[]): ParsedMilestonePlan {
   if (typeof value !== 'string' || !value) return {stages: [], groups: [], currentId: null}
   let tokens: MarkdownToken[]
   try {
@@ -454,7 +456,49 @@ export function parseMilestonePlan(value: unknown): ParsedMilestonePlan {
   }
   const section = findMilestoneSection(tokens)
   if (!section) return {stages: [], groups: [], currentId: null}
-  return parseStages(section, parseCurrentId(section))
+  const current = parseCurrentId(section)
+  return parseStages(section, current && ids && !ids.includes(current) ? null : current, ids)
+}
+
+// 写入复用顶层 token 和六列判定。原始行必须唯一，避免误改围栏内的同文示例。
+export function milestoneLayout(value: string, managedHeader?: string) {
+  const lines = value.split(/\r\n|\n|\r/)
+  const section = findMilestoneSection(markdownTokens(value.replace(/^\uFEFF/, '')))
+  if (!section) throw new Error('里程碑小节缺失')
+  const rows = new Map<string, {line: string; index: number; columns: TableColumns; cells: string[]}>()
+  let insert = -1
+  let managedTables = 0
+  let priority = -1
+  for (const token of section) {
+    const raw = text(token.raw).replace(/\n+$/, '').split('\n')
+    if (token.type === 'paragraph' && parseCurrentId([token])) {
+      if (priority !== -1 || raw.length !== 1 || !/^当前优先：M\d{2,4}$/.test(raw[0])) priority = -2
+      else {
+        priority = lines.indexOf(raw[0])
+        if (priority < 0 || lines.lastIndexOf(raw[0]) !== priority) priority = -2
+      }
+    }
+    if (token.type !== 'table') continue
+    const table = milestoneTable(token)
+    if (!table) continue
+    const starts = lines.flatMap((line, i) => line === raw[0] &&
+      raw.every((part, j) => part === lines[i + j]) ? [i] : [])
+    const start = starts.length === 1 ? starts[0] : -1
+    const writable = !managedHeader || managedHeader === raw.slice(0, 2).join('\n')
+    if (writable) {
+      managedTables++
+      insert = start < 0 ? -1 : start + 2
+    }
+    for (let j = 2; j < raw.length; j++) {
+      const cells = splitTableRow(raw[j])
+      const id = normaliseMilestoneId(cells[table.columns.id])
+      if (!validStageId(id)) continue
+      const index = start < 0 || cells.length !== 6 || rows.has(id) ? -1 : start + j
+      rows.set(id, {index, line: raw[j], columns: table.columns, cells: splitTableRow(raw[j], false)})
+      if (writable && index >= 0) insert = index + 1
+    }
+  }
+  return {rows, insert: managedTables === 1 ? insert : -1, priority}
 }
 
 function taskList(value: unknown): unknown[] {
@@ -483,6 +527,7 @@ function resolveStages(
   stages: MilestoneStage[],
   tasks: unknown,
   options: MilestoneEvidenceOptions,
+  strict: boolean,
 ): MilestoneStage[] {
   const lookup = taskLookup(tasks)
   const input = options.evidence === undefined ? readEvidenceFile(root) : options.evidence
@@ -493,7 +538,10 @@ function resolveStages(
   ]))
   const ready = [...evidenceByStage.values()].flatMap(record =>
     record && record.taskIds.every(id => lookup.get(id)?.status === 'done') ? [record.commits] : [])
-  const verified = verifyEvidenceCommits(root, ready, manifest?.targetBranch, options.targetCommit)
+  const branch = strict ? options.targetBranch : manifest?.targetBranch
+  const mismatch = strict && branch !== undefined && branch !== manifest?.targetBranch
+  const verified = verifyEvidenceCommits(root, ready, mismatch ? undefined : branch,
+    mismatch ? undefined : options.targetCommit, strict)
   return stages.map(stage => {
     const hasEvidence = records === null || Object.hasOwn(records, stage.id)
     const evidence = evidenceByStage.get(stage.id)
@@ -508,7 +556,10 @@ function resolveStages(
     }
     return {
       ...stage,
-      status: acceptance.source === 'plan' ? stage.status : acceptance.result === 'verified' ? '已验收' : '待验收',
+      ...(strict ? {planStatus: stage.status} : {}),
+      status: acceptance.source === 'plan'
+        ? strict && stage.status === '已验收' ? '待验收' : stage.status
+        : acceptance.result === 'verified' ? '已验收' : '待验收',
       taskIds,
       tasks: refs.map(ref => ({id: ref.id, title: ref.title, status: ref.status})),
       acceptance,
@@ -524,7 +575,9 @@ function within(root: string, target: string): boolean {
 function readEvidenceFile(projectRoot: string): unknown {
   const target = path.join(projectRoot, MILESTONE_EVIDENCE_PATH)
   try {
-    if (!lstatSync(target, {throwIfNoEntry: false})) return undefined
+    const info = lstatSync(target, {throwIfNoEntry: false})
+    if (!info) return undefined
+    if (!info.isFile() || info.nlink !== 1) return null
     const realTarget = realpathSync(target)
     if (!within(projectRoot, realTarget) || !statSync(realTarget).isFile()) return null
     return JSON.parse(readFileSync(realTarget, 'utf8').replace(/^\uFEFF/, ''))
@@ -570,15 +623,21 @@ function readPlan(root: unknown): PlanFile | null {
 export function loadMilestones(
   root: string,
   tasks: unknown = [],
-  options: MilestoneEvidenceOptions = {},
+  options: MilestoneEvidenceOptions & {ownership?: PlanOwnership | null; enforceOwnership?: boolean} = {},
 ): MilestoneModel {
   const model = emptyMilestoneModel()
-  const plan = readPlan(root)
+  const strict = options.enforceOwnership || 'ownership' in options
+  // 旧入口也必须隔离未完成的发布。无记录时 guardedPlan 只检查元数据。
+  const inspected = guardedPlan(root, options.ownership)
+  const guarded = strict || inspected.ownership.status === 'recovery_required' ? inspected : undefined
+  if (guarded) model.ownership = guarded.ownership
+  const plan = guarded ? guarded.plan : readPlan(root)
   if (!plan) return model
-  const parsed = parseMilestonePlan(plan.text)
+  model.path = options.ownership?.path ?? model.path
+  const parsed = 'parsed' in plan ? plan.parsed : parseMilestonePlan(plan.text)
   if (!parsed.stages.length && !parsed.currentId) return model
   model.updatedAt = plan.updatedAt
-  model.stages = resolveStages(plan.projectRoot, parsed.stages, tasks, options)
+  model.stages = resolveStages(plan.projectRoot, parsed.stages, tasks, options, !!strict)
   const verified = new Set(model.stages.filter(stage =>
     stage.acceptance?.source === 'evidence' && stage.acceptance.result === 'verified').map(stage => stage.id))
   model.groups = parsed.groups.map(group => ({
@@ -593,6 +652,7 @@ export function milestoneSignature(model: MilestoneModel | null | undefined): st
   const source = model && typeof model === 'object' ? model : emptyMilestoneModel()
   const stages = Array.isArray(source.stages) ? source.stages : []
   return JSON.stringify({
+    ownership: source.ownership,
     path: text(source.path),
     currentId: source.currentId == null ? '' : text(source.currentId),
     updatedAt: text(source.updatedAt),

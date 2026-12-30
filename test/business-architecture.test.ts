@@ -268,3 +268,16 @@ test('builds a public four-module map from isolated synthetic history', async t 
     (record: {taskIds: string[]}) => record.taskIds.includes('T-public-12')))
   assert.equal(git(root, 'status', '--porcelain=v1'), before)
 })
+
+test('历史补记和旧 Run 保留可达提交，不绑定当前验收',async t=>{
+  const {loadProjectBusinessArchitecture}=await import('../src/business-architecture-service.ts')
+  const root=project(t)
+  write(root,'src/app.ts','a')
+  const sha=commit(root,'app')
+  write(root,'docs/business-architecture.json',JSON.stringify({version:1,modules:[{id:'app',name:'app',paths:['src']}]}))
+  const rows=['T-old','T-history','T-current'].map(taskId=>({taskId,runId:taskId==='T-old'?'old':'new',currentRunId:'new',
+    data:JSON.stringify({changed:true,projectCommit:sha,historicalOnly:taskId==='T-history'})}))
+  const result=await loadProjectBusinessArchitecture({root,tasks:()=>[],db:{prepare:()=>({all:()=>rows})}})
+  assert.deepEqual(result.graph.modules[0].acceptedCommits[0].taskIds,['T-current'])
+  assert.deepEqual(result.historicalAttributions,[{sha,taskId:'T-old',runId:'old'},{sha,taskId:'T-history',runId:'new'}])
+})

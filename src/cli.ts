@@ -1,10 +1,15 @@
-import { readFileSync, existsSync, realpathSync, statSync, lstatSync } from 'node:fs'
+import { readFileSync, existsSync, realpathSync, statSync, lstatSync, mkdirSync, readdirSync, writeFileSync,
+  openSync, closeSync, fstatSync, ftruncateSync, unlinkSync } from 'node:fs'
+import { buildExternalHandoffPacket, formatExternalHandoffLaunchPrompt, handoffSections, type HandoffNotes,
+  isActiveWorker, redactHandoff, redactHandoffPath } from './supervisor.ts'
 import { spawn } from 'node:child_process'
 import { verifyElectronDist } from '../scripts/electron-integrity.mjs'
 import path from 'node:path'
+import { buildSnapshotSummary } from './snapshot-summary.ts'
+import { redact } from './store.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { call, ensureServer, isLongOperation, projectCommandTimeout, projectRoot } from './transport.mjs'
+import { call, ensureServer, inspectProjectGit, isLongOperation, projectCommandTimeout, projectRoot } from './transport.mjs'
 import { redactSupervisorCredential } from './supervisor-credential.ts'
 import { buildProjectBrief, formatProjectBrief, relatedTaskBriefs } from './project-brief.ts'
 import { initializePublication, publicationStatus, recoverArchiveWal, verifyLegacyLibraries } from './repository-verification.ts'
@@ -15,6 +20,12 @@ function take(name:string) {
   if(i<0)return undefined
   const value=args[i+1];if(!value||value.startsWith('--'))throw new Error('缺少 --'+name+' 参数')
   args.splice(i,2);return value
+}
+function restrictions() {
+  const manual=take('manual-acceptance'),reason=take('hold-merge'),release=flag('release-merge')
+  if(manual!==undefined&&!['on','off'].includes(manual)||release&&reason!==undefined)throw Error('合入限制参数无效')
+  return {manualAcceptance:manual===undefined?undefined:manual==='on',reason,
+    mergeHold:release?false:reason!==undefined?true:undefined}
 }
 function takeScopeNote() {
   const i=args.findIndex(arg=>arg==='--scope-note'||arg.startsWith('--scope-note='))
@@ -28,12 +39,34 @@ function takeScopeNote() {
   return value
 }
 function flag(name:string) {const i=args.indexOf('--'+name);if(i<0)return false;args.splice(i,1);return true}
+const statusHelp='ao status --brief [--json]  查看项目、活动 Worker、审批、里程碑和额度摘要'
+const guide=[
+ statusHelp,
+ 'ao review <任务ID>  只看差异',
+ 'ao assurance <任务ID> --mode quality|integrate --revision <N>  请求角色审查',
+ 'ao accept <任务ID>  验收可能写入本地目标分支',
+ 'ao merge-gate <任务ID> --hold-merge "用户要求暂缓"  记录口头禁止合入，--manual-acceptance on 开启手工验收',
+ 'ao milestones init|adopt|update  受控维护开发计划，冻结解除后用 ao milestones flush 补写',
+ 'ao milestones init --version v1.0 --file stages.json  文件内容为阶段数组，例如 [{"id":"M01","title":"起步"}]',
+ 'ao milestones adopt --mode managed_sections --ids M01  仅在用户明确授权后采纳',
+ 'ao milestones update M01 --status 进行中 --current',
+ 'ao milestones pending  查询待写数量、revision 和 queueId',
+ 'ao milestones discard --expected-revision N --queue-id ID  放弃整批待写事项，保留人工文件，必要时重新 adopt',
+ 'PowerShell  Get-Content -Raw -Encoding UTF8 params.json | ao rpc <方法> --stdin',
+].join('\n')
 const usage=[
  '调度 · 项目命令行（所有命令支持 --project 目录）',
+ 'ao guide  查看审查、验收和计划维护短指南',
+ 'ao guide --supervisor  阅读主控操作规则',
+ 'ao handoff [--project <目录>] [--goal <文本>] [--decisions <文本>] [--constraints <文本>] [--risks <文本>] [--next-steps <文本>] [--notes-file <JSON或MD路径>] [--json]',
+ statusHelp,
  'ao ui | status | doctor | worktrees | bind [原生聊天ID] | server',
  'ao worktrees plan [--limit 1..200] [--offset N] [--json]',
  'ao worktrees clean --file 确认JSON [--apply]（仅接受所选 [{id,fingerprint}]；默认只预演）',
- 'ao create --title 标题 (--prompt 说明 | --prompt-file 文件) (--accept 验收条件 | --accept-file 文件) [--profile 配置] [--depends T-ID,T-ID]',
+ 'ao create --title 标题 (--prompt 说明 | --prompt-file 文件) (--accept 验收条件 | --accept-file 文件) [--profile 配置] [--depends T-ID,T-ID] [--delivery-mode fast|standard|strict] [--manual-acceptance on|off] [--hold-merge 原因]',
+ 'ao edit|update 任务ID --revision 工单修订号 --delivery-mode fast|standard|strict',
+ 'ao merge-gate 任务ID [--hold-merge 原因 | --release-merge] [--manual-acceptance on|off] [--gate-revision 限制修订号]',
+ '手工放行先 ao review，再 ao accept 加 --approval 复核返回的 approval',
  'ao dispatch 任务ID [--profile 配置] | steer 任务ID --text 补充 | cancel 任务ID',
  'ao review 任务ID [--request-id 操作ID] | preflight 任务ID | accept 任务ID --revision 差异版本 --summary 验收依据 [--request-id 操作ID]',
  'ao operation-status 操作ID（等待结果、断线、超时后查询，不重新提交）',
@@ -218,7 +251,13 @@ export function uiLaunchSpec(
   const exe=[baseEnv.AO_ELECTRON,path.join(appDir,'node_modules','electron','dist','electron.exe'),
     baseEnv.LOCALAPPDATA?path.join(baseEnv.LOCALAPPDATA,'AgentOrchestrator','desktop-runtime','node_modules','electron','dist','electron.exe'):undefined]
     .find((v):v is string=>Boolean(v&&existsSync(v)))
-  if(!exe)throw new Error('未找到桌面运行文件。请运行 npm run setup:desktop，然后重试。')
+  if(!exe){
+    const installer='安装Electron-45.4.1（预计2至10分钟）.cmd'
+    const isLitePackage=existsSync(path.join(appDir,installer))&&!existsSync(path.join(appDir,'.git'))
+      &&!existsSync(path.join(appDir,'scripts','pack-portable.mjs'))
+    if(isLitePackage)throw new Error(`当前为 BatonOps Lite 轻量包，尚未安装桌面运行环境（Electron 45.4.1）。请先运行当前目录的 ${installer} 完成安装，或直接下载含运行环境的 Full 完整包后重试。`)
+    throw new Error('未找到桌面运行文件（Electron 45.4.1）。如为源码目录，请在 BatonOps 根目录运行 npm run setup:desktop；如为便携包，请下载 Full 完整包或先安装 Electron 后重试。')
+  }
   let explicitProject:string|undefined
   for(let i=0;i<cliArgs.length;i+=1) {
     const token=cliArgs[i]
@@ -262,6 +301,189 @@ export function verifiedUiExecutable(candidate:string) {
   verifyElectronDist(path.dirname(exe))
   return exe
 }
+type HandoffIdentity={dev:bigint,ino:bigint}
+function sameIdentity(a:HandoffIdentity,b:HandoffIdentity){
+  return a.dev===b.dev&&a.ino===b.ino
+}
+function handoffDirectory(root:string,allowMissing=false,bindings=new Map<string,HandoffIdentity>()) {
+  let dir=root
+  for(const name of ['.ao','handoffs']){
+    dir=path.join(dir,name)
+    const stat=lstatSync(dir,{bigint:true,throwIfNoEntry:false})
+    const bound=bindings.get(dir)
+    if(bound&&(!stat||!sameIdentity(bound,stat)))throw Error('交接目录身份变化，拒绝写入')
+    if(!stat && allowMissing)continue
+    if(!stat)throw Error('交接目录不存在')
+    if(stat.isSymbolicLink()||!stat.isDirectory()||path.relative(realpathSync.native(root),realpathSync.native(dir))!==path.relative(root,dir))
+      throw Error('交接目录不安全，拒绝符号链接或路径逃逸')
+    bindings.set(dir,stat)
+  }
+  return dir
+}
+
+function writeHandoff(root:string,name:string,markdown:string,bindings:Map<string,HandoffIdentity>){
+  const dir=handoffDirectory(root,true,bindings)
+  if(!bindings.has(dir))mkdirSync(dir,{mode:0o700})
+  const target=path.join(handoffDirectory(root,false,bindings),name)
+  const fd=openSync(target,'wx',0o600)
+  try {
+    const opened=fstatSync(fd,{bigint:true})
+    const matches=()=>{
+      const current=lstatSync(target,{bigint:true,throwIfNoEntry:false})
+      return current?.isFile()&&sameIdentity(opened,current)
+    }
+    const verify=()=>{
+      handoffDirectory(root,false,bindings)
+      if(!matches()||fstatSync(fd,{bigint:true}).nlink!==1n||
+        path.relative(realpathSync.native(root),realpathSync.native(target))!==path.relative(root,target))
+        throw Error('交接文件身份变化，拒绝写入')
+    }
+    try {
+      verify()
+      writeFileSync(fd,markdown)
+      verify()
+    }catch(error){
+      // Even if the directory was moved, clear only our open file, never its replacement.
+      try{ftruncateSync(fd,0)}catch{}
+      try{if(matches())unlinkSync(target)}catch{}
+      throw error
+    }
+  }finally{closeSync(fd)}
+  return target
+}
+
+function handoffHint(root:string,done:number) {
+  let latestFile:string|null=null, latestAt:string|null=null
+  let newest=-Infinity
+  try {
+    const dir=handoffDirectory(root)
+    for(const name of readdirSync(dir)){
+      if(!/^handoff-[\w-]+\.md$/.test(name))continue
+      const stat=lstatSync(path.join(dir,name),{throwIfNoEntry:false})
+      if(stat?.isFile() && stat.mtimeMs>newest){
+        newest=stat.mtimeMs
+        latestFile=redactHandoff(name)
+        latestAt=stat.mtime.toISOString()
+      }
+    }
+  } catch { /* A missing or inaccessible handoff directory must not break status. */ }
+  return {latestFile,latestAt,suggested:done>=10||Date.now()-newest<=7*86400000}
+}
+
+function handoffNotes(){
+  const file=take('notes-file')
+  const notes:HandoffNotes={}
+  const keys=Object.keys(handoffSections) as (keyof typeof handoffSections)[]
+  if(file){
+    let text:string
+    try {text=readFileSync(file,'utf8').replace(/^\uFEFF+/,'')}catch{throw Error('无法读取交接说明文件')}
+    if(path.extname(file).toLowerCase()==='.json'){
+      let data
+      try {data=JSON.parse(text)}catch{throw Error('交接说明 JSON 格式无效')}
+      if(!data||typeof data!=='object'||Array.isArray(data)||Object.keys(data).some(k=>!Object.hasOwn(handoffSections,k)||typeof data[k]!=='string'))
+        throw Error('交接说明须为仅含五段文本字段的 JSON 对象')
+      Object.assign(notes,data)
+    }else notes.extra=text
+  }
+  for(const key of keys){
+    const value=take(key==='nextSteps'?'next-steps':key)
+    if(value!==undefined)notes[key]=value
+  }
+  if(args.length)throw Error('ao handoff 存在未知或重复参数')
+  return notes
+}
+
+async function externalHandoff(root:string,app:string,nativeContext:any){
+  const json=flag('json'), notes=handoffNotes()
+  const bindings=new Map<string,HandoffIdentity>()
+  handoffDirectory(root,true,bindings)
+  let snapshot,state,ping
+  try {
+    snapshot=await call(root,'snapshot.summary',{recentEventLimit:5},projectCommandTimeout('snapshot.summary'),nativeContext)
+    // supervisor.state assembles projectCheckpoint and supervisorSummary on the service.
+    state=await call(root,'supervisor.state',{checkpoint:true},projectCommandTimeout('supervisor.state'),nativeContext)
+    ping=await call(root,'ping',{},2500,nativeContext)
+  }catch(error){
+    if(isOfflineServiceError(error))throw Error('项目服务当前离线，ao handoff 不会自动启动服务，请先启动服务')
+    throw error
+  }
+  if(!state?.checkpoint||!state.summary?.state)throw Error('当前服务尚未提供总控交接快照')
+  const branch=await inspectProjectGit(root,['branch','--show-current'])||'HEAD (detached)'
+  const head=await inspectProjectGit(root,['rev-parse','--verify','HEAD']).catch(()=>'不可用')
+  const status=await inspectProjectGit(root,['status','--porcelain=v1','--no-renames','--untracked-files=normal'])
+  const dirty=status?'有改动（'+status.split('\n').length+' 项）':'干净'
+  const createdAt=new Date().toISOString(), credential=nativeContext?.credential
+  const stamp=createdAt.slice(0,19).replace(/[-:]/g,'').replace('T','-')
+  const name='handoff-'+stamp+'-'+randomUUID().slice(0,8)+'.md'
+  const {summary,markdown}=buildExternalHandoffPacket({root,createdAt,snapshot,state,ping,branch,head,dirty,notes,credential})
+  const relative='.ao/handoffs/'+name
+  try {
+    await inspectProjectGit(root,['check-ignore','-q','--',relative])
+  }catch{throw Error('交接路径未被 Git 忽略或已跟踪，拒绝写入')}
+  const target=writeHandoff(root,name,markdown,bindings)
+  const filePath=redactHandoffPath(target,credential)
+  const launchPrompt=formatExternalHandoffLaunchPrompt(root,app,target,credential)
+  console.log(json?JSON.stringify({filePath,createdAt,launchPrompt,summary}):
+    '已生成交接单 '+filePath+'\n'+summary+'\n新窗启动词\n'+launchPrompt)
+}
+
+async function statusBrief(root:string,summary:any,ping:any) {
+  const short=(value:unknown,max=80)=>{
+    if(typeof value!=='string')return '-'
+    const text=redact(value).replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu,' ')
+    return text.length>max?text.slice(0,max)+'…':text
+  }
+  let branch='未知'
+  try {
+    const ref=await inspectProjectGit(root,['branch','--show-current'])
+    // Local Git output bypasses the service. Apply its run.branch projection before cropping.
+    const safe=buildSnapshotSummary({tasks:[],runs:[{id:'HEAD',branch:ref}]}).runs[0].branch
+    if(typeof safe==='string')branch=short(safe.replace(/((?:token|secret|credential|key)=).*/i,'$1[已隐藏]'))||'HEAD (detached)'
+  } catch {}
+  const project={name:short(summary.project.name),path:short(summary.project.path,320),branch,
+    serviceVersion:short(ping.serviceVersion??summary.project.serviceVersion),buildSha:short(ping.buildSha),draining:ping.draining}
+  const tasks=new Map<string,any>()
+  const counts={total:summary.tasks.length,running:0,review:0,queued:0,blocked:0,done:0}
+  for(const task of summary.tasks) {
+    tasks.set(task.id,task)
+    const status=task.status as keyof typeof counts
+    if(status!=='total'&&Object.hasOwn(counts,status))counts[status]++
+  }
+  const active=summary.runs.filter(isActiveWorker)
+  const workers=active.slice(0,20).map((r:any)=>{
+    const task=tasks.get(r.taskId)
+    return {taskId:short(r.taskId),title:short(task?.title,48),runId:short(r.id),status:short(r.status,32),profileId:short(r.profileId??task?.profileId)}
+  })
+  const plan=summary.milestones,status=short(plan?.ownership?.status,32)
+  const progress=plan?.counts
+  const display=['managed','managed_sections','readonly_display','copy_to_managed'].includes(status)
+    &&Number.isSafeInteger(progress?.accepted)&&Number.isSafeInteger(progress?.total)
+  const milestones={ownership:{status},...(display?{counts:{accepted:progress.accepted,total:progress.total}}:{})}
+  const quota=Object.entries<any>(summary.quota??{}).filter(([,q])=>Number.isFinite(q?.usedPercent))
+    .slice(0,8).map(([id,q])=>({profileId:short(id),usedPercent:q.usedPercent,resetsAt:Number.isFinite(q.resetsAt)?q.resetsAt:null}))
+  const health=summary.bridge?.health
+  const bridge=['ok','no_record','missing_service','unsupported_method','service_unavailable','timeout','busy','invalid_response','read_failed','unavailable'].includes(health)?health:'unknown'
+  return {project,counts,activeWorkerCount:active.length,workers,pendingRequests:summary.pendingRequests.length,milestones,quota,bridge,
+    handoff:handoffHint(root,counts.done)}
+}
+
+function formatStatusBrief(view:Awaited<ReturnType<typeof statusBrief>>) {
+  const {project:p,counts:c,workers,activeWorkerCount,milestones:m,quota,bridge}=view
+  return [
+    `项目  ${p.name}  ${p.path}  分支 ${p.branch}`,
+    `服务  serviceVersion=${p.serviceVersion}  buildSha=${p.buildSha}  draining=${p.draining}`,
+    `工单  总数 ${c.total}  运行中 ${c.running}  待验收 ${c.review}  排队中 ${c.queued}  受阻 ${c.blocked}  已完成 ${c.done}`,
+    `活动 Worker ${activeWorkerCount}  待审批 ${view.pendingRequests}`,
+    ...workers.map((w:any)=>`  ${w.taskId}  ${w.title}  ${w.runId}  ${w.status}  ${w.profileId}`),
+    ...(workers.length<activeWorkerCount?[`  另有 ${activeWorkerCount-workers.length} 个 Worker`]:[]),
+    '里程碑  '+m.ownership.status+(m.counts?`  已验收 ${m.counts.accepted}/${m.counts.total}`:''),
+    '额度  '+(quota.map(q=>q.profileId+' 已用 '+q.usedPercent+'%').join('  ')||'暂无数据')+
+      '  费用桥 '+bridge+(bridge==='missing_service'?'（非阻塞，仅无法采集费用与余额）':''),
+    ...(view.handoff.suggested||view.handoff.latestFile?
+      ['交接  '+(view.handoff.latestFile?'最近交接单 '+view.handoff.latestFile+'  ':'')+'换新窗或阶段切换前可运行 ao handoff']:[]),
+  ].join('\n')
+}
+
 async function main() {
  const codexThreadId=process.env.CODEX_THREAD_ID||undefined
  const credential=process.env.AO_SUPERVISOR_CREDENTIAL
@@ -270,6 +492,16 @@ async function main() {
  const nativeContext=codexThreadId!==undefined||credential!==undefined ? {codexThreadId,credential} : undefined
  const explicitProject=take('project')
  const command=args.shift()||'help'
+ if(command==='guide'){
+   const supervisor=flag('supervisor')
+   if(args.length)throw Error('ao guide 存在未知或重复参数')
+   if(!supervisor){console.log(guide);return}
+   let rules:string
+   try {rules=readFileSync(new URL('../主控操作规则.md',import.meta.url),'utf8')}
+   catch {throw Error('BatonOps 程序目录缺少或无法读取主控操作规则.md')}
+   process.stdout.write(rules.replace(/^\uFEFF+/,''))
+   return
+ }
  if(command==='help'||command==='--help'||command==='-h'){console.log(usage);return}
  const app=fileURLToPath(new URL('../',import.meta.url))
  if(command==='ui'){
@@ -302,6 +534,7 @@ async function main() {
    }
    throw error
  }
+ if(command==='handoff')return externalHandoff(root,app,nativeContext)
   if(command==='publication-status'){
     if(args.length)throw Error('publication-status 不接收其他参数')
     console.log(redactSupervisorCredential(JSON.stringify(await publicationStatus(root),null,2)))
@@ -333,6 +566,21 @@ async function main() {
     return
   }
  if(command==='server'){process.argv=[process.argv[0],'server',root];await import('./server.ts');return}
+ if(command==='status'&&flag('brief')){
+   const asJson=flag('json')
+   if(args.length)throw Error('未识别的参数 '+args.join(' '))
+   let summary,ping
+   try {
+     summary=await call(root,'snapshot.summary',{recentEventLimit:0,previewLimit:1},projectCommandTimeout('snapshot.summary'),nativeContext)
+     ping=await call(root,'ping',{},2500,nativeContext)
+   } catch(error) {
+     if(isOfflineServiceError(error))throw Error('项目服务当前离线，只读命令 ao status --brief 不会自动启动服务，请先启动服务')
+     throw error
+   }
+   const view=await statusBrief(root,summary,ping)
+   console.log(redactSupervisorCredential(asJson?JSON.stringify(view):formatStatusBrief(view)))
+   return
+ }
  if(command==='brief'){
    const asJson=flag('json'),from=take('from'),taskId=args.shift()
    if(args.length)throw Error('未识别的参数 '+args.join(' '))
@@ -348,7 +596,9 @@ async function main() {
      previousRef=from||previous?.base||undefined
    }
    const cwd=task?snapshot.runs.find((item:any)=>item.taskId===task.id)?.cwd:root
-   const brief=buildProjectBrief({cwd:cwd&&existsSync(cwd)?cwd:root,projectRoot:root,previousCwd,previousRef,
+   // 无任务导览保持离线可用，不为查询启动服务或初始化项目。
+   const plan=await call(root,'milestones.brief',{},2500).catch(()=>undefined)
+   const brief=buildProjectBrief({plan,cwd:cwd&&existsSync(cwd)?cwd:root,projectRoot:root,previousCwd,previousRef,
      relatedTasks:task?relatedTaskBriefs(snapshot.tasks,task.id):[]})
    console.log(redactSupervisorCredential(asJson?JSON.stringify(brief,null,2):
      (task?'任务  '+task.id+'  '+task.title+'\n':'')+formatProjectBrief(brief)))
@@ -443,10 +693,19 @@ async function main() {
      if(promptText!==undefined&&promptFile!==undefined)throw Error('请只使用 --prompt 或 --prompt-file 之一')
      if(acceptText!==undefined&&acceptFile!==undefined)throw Error('请只使用 --accept 或 --accept-file 之一')
      method='task.create'
-     p={title:take('title'),prompt:promptFile!==undefined?readFileSync(promptFile,'utf8'):promptText,
+     p={...restrictions(),deliveryMode:take('delivery-mode'),title:take('title'),prompt:promptFile!==undefined?readFileSync(promptFile,'utf8'):promptText,
        acceptance:acceptFile!==undefined?readFileSync(acceptFile,'utf8'):acceptText,
        profileId:take('profile'),requestId:take('request-id'),dependencies:(take('depends')||'').split(',').filter(Boolean)}
      break
+   }
+   case 'edit':case 'update':{
+     const deliveryMode=take('delivery-mode'),expectedRevision=Number(take('revision'))
+     if(!deliveryMode||!Number.isSafeInteger(expectedRevision))throw Error('请填写交付模式和工单修订号')
+     method='task.edit';p={id:args.shift(),deliveryMode,expectedRevision};break
+   }
+   case 'merge-gate':{
+     const gate=restrictions(),revision=take('gate-revision')
+     method='task.mergeGate';p={...gate,id:args.shift(),expectedGateRevision:revision===undefined?undefined:Number(revision)};break
    }
    case 'dispatch':method='task.dispatch';p={profileId:take('profile'),id:args.shift()};break
    case 'changes':method='task.changes';p={message:take('text'),profileId:take('profile'),id:args.shift()};break
@@ -458,7 +717,29 @@ async function main() {
    case 'cancel':case 'pause':method='task.'+command;p={id:args.shift()};break
    case 'operation-status':method='operation.status';p={requestId:args.shift()};break
    case 'preflight':method='quality.preflight';p={id:args.shift()};timeout=60000;break
-   case 'milestones':method='milestones.state';break
+   case 'milestones': {
+     const action=args.shift()??'state'
+     if(!['state','init','adopt','update','flush','pending','discard'].includes(action)) throw Error('未知里程碑操作')
+     method='milestones.'+action
+     if(action==='init'){
+       const file=take('file'),stages=take('stages')
+       if(file&&stages) throw Error('--file 与 --stages 只能选一个')
+       p={version:take('version'),stages:JSON.parse(file?readFileSync(file,'utf8').replace(/^\uFEFF/,''):stages??'[]')}
+     }else if(action==='adopt'){
+       p={mode:take('mode'),ids:take('ids')?.split(',')}
+     }else if(action==='discard'){
+       const revision=take('expected-revision'),queueId=take('queue-id')
+       if(!revision||!/^\d+$/.test(revision)||!queueId) throw Error('请指定 --expected-revision 和 --queue-id')
+       p={expectedRevision:Number(revision),queueId}
+     }else if(action==='update'){
+       const revision=take('expected-revision')
+       if(revision!==undefined&&!Number.isSafeInteger(Number(revision))) throw Error('无效计划版本')
+       p={id:args.shift(),title:take('title'),status:take('status'),remaining:take('remaining'),
+         evidence:take('evidence'),taskIds:take('tasks')?.split(','),current:flag('current'),
+         expectedRevision:revision===undefined?undefined:Number(revision)}
+     }
+     break
+   }
    case 'worktrees':{
      timeout=180000
      const action=args.shift()
@@ -533,7 +814,7 @@ async function main() {
      p=mode?{id,mode,expectedRevision:Number(version),requestId,repairOverride:override,...(scopeNote===undefined?{}:{scopeNote})}:{id}
      break
    }
-   case 'accept':method='task.accept';p={revision:take('revision'),summary:take('summary'),requestId:take('request-id'),id:args.shift()};break
+   case 'accept':method='task.accept';p={approval:take('approval'),revision:take('revision'),summary:take('summary'),requestId:take('request-id'),id:args.shift()};break
    case 'answer':method='run.answer';p={requestId:take('request'),value:take('value'),id:args.shift()};break
    case 'events':case 'wait':{
      const secondsValue=Number(take('seconds')||45),afterValue=Number(take('after')||0)

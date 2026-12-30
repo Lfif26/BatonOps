@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import childProcess, { spawnSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import path from 'node:path'
-import type { Store } from './store.ts'
+import {clipEventText, decodeStoredData, type Store} from './store.ts'
+import {decodeStoredText, redactText} from './snapshot-summary.ts'
 import {evaluateFastModeGate, type DeliveryIdentity, type DeliveryRevision, type FastGateFacts,
   type RequiredTests} from './delivery-policy.ts'
 import {currentTestEnvironment, formatVerificationCommand, hashAcceptance, hashDependencies,
@@ -670,7 +671,7 @@ function evidenceFromMachine(row: any, data: StoredEvidenceData): VerificationEv
     runtime: data.runtime,
     origin: {kind: 'machine', recorder: 'preflight.verification',
       taskId: data.taskId, runId: data.runId, eventSeq: Number(row.seq)},
-    summary: String(row.message ?? ''),
+    summary: decodeStoredText(String(row.message ?? '')),
     reusable: false,
     reuseBlocker: null
   }
@@ -682,7 +683,7 @@ function machineEvidence(store: Store): Array<{evidence: VerificationEvidence; p
   const result: Array<{evidence: VerificationEvidence; projectKey: string}> = []
   for (const row of rows) {
     try {
-      const data = JSON.parse(String(row.data)) as StoredEvidenceData
+      const data = decodeStoredData(JSON.parse(String(row.data))) as StoredEvidenceData
       if (data.schemaVersion !== SCHEMA_VERSION || data.measured !== true || typeof data.command !== 'string' ||
           !data.runtime || typeof data.runtime.fingerprint !== 'string') continue
       result.push({evidence: evidenceFromMachine(row, data), projectKey: String(data.projectKey ?? '')})
@@ -713,7 +714,7 @@ function manualEvidence(store: Store, taskId: string): VerificationEvidence[] {
         finishedAt: null,
         runtime: null,
         origin: {kind: 'manual', recorder: 'task.verify', taskId, runId: String(row.runId ?? ''), eventSeq: Number(row.seq)},
-        summary: String(row.message ?? ''),
+        summary: decodeStoredText(String(row.message ?? '')),
         reusable: false,
         reuseBlocker: 'manual_registration'
       })
@@ -1039,7 +1040,7 @@ export function recordExecutedVerification(input: ExecutedVerificationInput): Ve
     runId: run.id
   }
   const message = '机器实测：' + command + ' → ' + input.result +
-    (input.summary?.trim() ? '；' + input.summary.trim().slice(0, 1200) : '')
+    (input.summary?.trim() ? '；' + clipEventText(input.summary.trim(), 1200) : '')
   const eventSeq = store.event(EVIDENCE_EVENT, message, task.id, run.id, data)
   return {
     measured: true,
@@ -1052,7 +1053,7 @@ export function recordExecutedVerification(input: ExecutedVerificationInput): Ve
     finishedAt,
     runtime,
     origin: {kind: 'machine', recorder: 'preflight.verification', taskId: task.id, runId: run.id, eventSeq},
-    summary: message,
+    summary: redactText(message),
     // 单独一条记录尚不知道调用上下文；只有同树且同环境的匹配结果才可标为可复用。
     reusable: false,
     reuseBlocker: 'context_not_checked'

@@ -25,7 +25,18 @@ globalThis.boardRuntime=(()=>{
     }
     input('autoDispatch','新工单自动申请派发','checkbox',current.autoDispatch)
     input('autoRetry','临时错误最多自动重试一次。有重置时间的限流会等到重置后重试。','checkbox',current.autoRetry)
-    input('autoMerge','总控登记复核通过后合并该版本','checkbox',current.autoMerge)
+    // autoMerge on older services controls task.verify only; it is not a manual hold.
+    const modern = Object.hasOwn(current,'manualAcceptance') || Object.hasOwn(ctx.snapshot.project,'manualAcceptance')
+    const flags = [current.manualAcceptance,ctx.snapshot.project.manualAcceptance].filter(value=>value!==undefined)
+    const manual = flags.includes(true) ? true : flags.length && flags.every(value=>value===false) ? false : undefined
+    if (modern) {
+      fields.push(node('p', manual === true ? '项目要求手工验收：合入前停下。'
+        : manual === false ? '项目默认自动合入本地目标；工单限制仍优先。' : '项目交付方式待核实。'),
+        node('p','此面板只读显示手工验收设置，不会代为解除项目或工单限制。'))
+    } else if (typeof current.autoMerge === 'boolean') {
+      input('autoMerge','旧服务：登记复核通过后按条件自动合入本地目标','checkbox',current.autoMerge)
+      fields.push(node('p','关闭旧选项不会阻止其他验收路径写入。此服务不能确认手工限制，桌面只展示候选交付。'))
+    } else fields.push(node('p','交付方式未知：服务未报告设置，仅展示候选，不修改原设置。'))
     input('autoQualityReview','普通工单待验收时自动送质量审查，仅处理启用后的新交付；不授予 Git 合并','checkbox',current.autoQualityReview===true)
     input('monitorQuota','显示低额度提醒和额度阻塞弹窗','checkbox',current.monitorQuota)
     input('lowQuotaPercent','剩余百分比提醒阈值','number',current.lowQuotaPercent,0,100)
@@ -38,12 +49,30 @@ globalThis.boardRuntime=(()=>{
     ],current.isolation==='shared-readonly'?'shared-readonly':'worktree')
     const limits={}
     for(const p of ctx.snapshot.plugins) {
-      input('limit-'+p.id,p.title+' 同时执行上限','number',current.harnessLimits[p.id]??8,1,8)
+      input('limit-'+p.id,p.title+' 同时执行上限','number',current.harnessLimits?.[p.id]??8,1,8)
       limits[p.id]=values['limit-'+p.id]
     }
-    ctx.openDialog('运行与额度策略',fields,'保存',()=>ctx.call('policy.save',{
+    const strict = typeof current.strictSupervisorBinding === 'boolean'
+    const advanced = node('details')
+    input('strictSupervisorBinding','严格主控绑定（strictSupervisorBinding）','checkbox',current.strictSupervisorBinding === true)
+    values.strictSupervisorBinding.disabled = !strict
+    advanced.append(node('summary','高级安全'),fields.pop(),
+      node('p',strict ? '仅在多主控需要强隔离时开启。开启后主控写入需要有效绑定凭据。' : '项目服务未报告绑定策略，请升级后再设置。'))
+    fields.push(advanced)
+    async function savePolicy(patch) {
+      const result = await ctx.call('policy.save',patch)
+      if (Object.hasOwn(patch,'strictSupervisorBinding')) {
+        const fresh = await ctx.call('snapshot.summary',{recentEventLimit:1,previewLimit:64})
+        if (fresh?.project?.policy?.strictSupervisorBinding !== patch.strictSupervisorBinding)
+          throw Error('严格主控绑定未生效。其他策略可能已保存，请重新打开设置核对桌面端和项目服务版本。')
+      }
+      return result
+    }
+    ctx.openDialog('运行与额度策略',fields,'保存',()=>savePolicy({
+      ...(strict && values.strictSupervisorBinding.checked !== current.strictSupervisorBinding
+        ? {strictSupervisorBinding:values.strictSupervisorBinding.checked} : {}),
       expectedRevision:current.revision,autoDispatch:values.autoDispatch.checked,autoRetry:values.autoRetry.checked,
-      autoMerge:values.autoMerge.checked,autoQualityReview:values.autoQualityReview.checked,
+      ...(values.autoMerge && values.autoMerge.checked!==current.autoMerge ? {autoMerge:values.autoMerge.checked} : {}),autoQualityReview:values.autoQualityReview.checked,
       monitorQuota:values.monitorQuota.checked,lowQuotaPercent:values.lowQuotaPercent.valueAsNumber,
       quotaIntervalMs:values.quotaInterval.valueAsNumber*1000,drainTimeoutMs:values.drainTimeout.valueAsNumber*1000,
       maxRepairRounds:values.maxRepairRounds.valueAsNumber,

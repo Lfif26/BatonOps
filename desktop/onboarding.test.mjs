@@ -814,6 +814,45 @@ test('real desktop HTML preserves CSP, reference controls and the existing rende
     '#toggle-module-docs must appear between .ob-role-grid and .ob-pledge-banner')
   const js=await readFile(path.join(desktop,'onboarding.js'),'utf8')
   assert.doesNotMatch(js,/\binnerHTML\b|\.style\s*\./)
+  for (const id of ['ob-probe-strip','ob-probe-items','ob-toggle-advanced-btn','ob-advanced-drawer']) {
+    assert.equal([...html.matchAll(new RegExp('id="'+id+'"','g'))].length,1,id)
+  }
+  const obCss = await readFile(path.join(desktop,'onboarding.css'),'utf8')
+  const m11Css = await readFile(path.join(desktop,'m11-workspace.css'),'utf8')
+  const m22ObCss = obCss.slice(obCss.indexOf('M22-02'))
+  const m22M11Css = m11Css.slice(m11Css.indexOf('M22-02'))
+  assert.ok(m22ObCss.length > 100 && m22M11Css.length > 100, 'missing M22-02 CSS sections')
+  for (const [name, css] of [['onboarding.css (M22-02)', m22ObCss], ['m11-workspace.css (M22-02)', m22M11Css]]) {
+    assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b/i, name + ' must not use bare hex colors')
+    assert.doesNotMatch(css, /\b(?:rgb|rgba|hsl|hsla)\s*\(/i, name + ' must not use raw rgb/hsl colors')
+    assert.doesNotMatch(css, /--ao-p-/i, name + ' must use semantic tokens, not primitive --ao-p-*')
+  }
+})
+
+test('projects:probe IPC attaches read-only three-state authState without exposing secrets', async t => {
+  const root = await rootFor(t)
+  const sh = await shellFixture(root, [], {
+    execFile: (_exe, _args, _opts, cb) => {
+      cb(null, {
+        stdout: JSON.stringify({
+          plugins: [
+            { id: 'codex', title: 'Codex App Server', available: true, enabled: true, message: 'ok', version: '1.2.3', capabilities: ['approval'], models: [] },
+            { id: 'dsh', title: 'DeepSeek Harness', available: false, enabled: true, message: 'not configured', capabilities: [], models: [] },
+          ],
+          profiles: [{ id: 'codex', name: 'Codex', adapter: 'codex' }],
+        }),
+        stderr: '',
+      })
+    },
+  })
+  const result = await sh.invoke(sh.views[0], 'projects:probe')
+  assert.ok(result.authState && Array.isArray(result.authState.items))
+  assert.ok(['ready', 'installed_unauthenticated', 'missing'].includes(result.plugins[0].authState))
+  assert.ok(['ready', 'installed_unauthenticated', 'missing'].includes(result.plugins[1].authState))
+  for (const item of result.authState.items) {
+    assert.ok(['ready', 'installed_unauthenticated', 'missing'].includes(item.authState))
+    assert.deepEqual(Object.keys(item).filter(k => !['id', 'title', 'authState', 'loginCommand'].includes(k)), [])
+  }
 })
 
 function uiFixtures() {
@@ -833,16 +872,30 @@ function uiFixtures() {
     if(method==='snapshot.delta')return {mode:'delta',epoch:'fixture',fromSeq:0,highWaterSeq:0,unchanged:true}
     if(method==='snapshot'||method==='snapshot.summary')return {
       version:1,epoch:'fixture',highWaterSeq:0,tasks:[],runs:[],events:[],recentEvents:[],pendingRequests:[],plugins,profiles,
-      project:{...actual,defaultProfileId:'demo',permissionMode:'workspace-write',
+      project:{...actual,appDir:'C:\\tool',defaultProfileId:'demo',permissionMode:'workspace-write',
         policy:{autoQualityReview:true,harnessLimits:{},quotaIntervalMs:60000,drainTimeoutMs:900000}}}
     throw Error('synthetic only '+method)
   },copyText:async text=>{window.lastCopy=text}}
   window.projects={
     list:async()=>({current:actual,toolDir:'C:\\tool',projects:saved}),
-    probe:async()=>({plugins:[{id:'codex',title:'Codex',available:true,version:'1.2.3',capabilities:['approval']},
-      {id:'dsh',title:'DSH',available:false,message:'未发现'}],
-      profiles:[{id:'codex',name:'Codex 原生配置',adapter:'codex'},
-        {id:'astra',name:'Astra',adapter:'codex',model:'gpt-6.3-astra',effort:'max'}]}),
+    probe:async()=>({
+      plugins:[
+        {id:'codex',title:'Codex',available:true,authState:'ready',version:'1.2.3',capabilities:['approval']},
+        {id:'dsh',title:'DSH',available:false,authState:'missing',message:'未发现'}
+      ],
+      profiles:[
+        {id:'codex',name:'Codex 原生配置',adapter:'codex'},
+        {id:'astra',name:'Astra',adapter:'codex',model:'gpt-6.3-astra',effort:'max'}
+      ],
+      authState:{
+        allReady:false,readyCount:1,unauthenticatedCount:1,missingCount:1,
+        items:[
+          {id:'codex',title:'Codex',authState:'ready'},
+          {id:'claude',title:'Claude',authState:'installed_unauthenticated',loginCommand:'claude login'},
+          {id:'gemini',title:'Gemini',authState:'missing'}
+        ]
+      }
+    }),
     pickFolder:async()=>window.lastCopy ? window.projects.preflight('beta') : ({id:'scratch',name:'Scratch',path:'C:\\test\\scratch',validDir:true,isGit:false,status:'non-git',canInitEmpty:true}),
     preflight:async id=>({...items.find(x=>x.id===id),id,validDir:true,isGit:id!=='scratch',status:'ready',
       governance:{token:'key-'+id,baseline:'version-'+id,mode:'standard',readOnly:false,values:{review:id==='alpha',watchdog:id==='alpha',
@@ -876,9 +929,50 @@ async function exerciseOnboarding() {
     check($('ob-skip-btn').disabled,'no-project skip opened empty board')
     check(document.querySelector('#harness-card-list svg').getAttribute('aria-hidden')==='true','glyph exposed')
     check(!document.querySelector('[style]'),'new onboarding wrote style attributes')
+    // M22-02: Single-screen default launch shows folder picker immediately, advanced drawer collapsed by default.
+    check(!$('ob-panel-3').hidden,'single-screen onboarding must show folder picker directly on launch')
+    check($('ob-advanced-drawer').hidden && $('ob-toggle-advanced-btn').getAttribute('aria-expanded')==='false',
+      'advanced drawer must be collapsed by default')
+    const strip=$('ob-probe-strip')
+    check(!strip.hidden && strip.dataset.compact==='false','3-state probe strip missing')
+    check(strip.querySelector('[data-cli-id="codex"][data-auth-state="ready"]'),'missing ready CLI chip')
+    const claudeChip=strip.querySelector('[data-cli-id="claude"][data-auth-state="installed_unauthenticated"]')
+    check(claudeChip && claudeChip.textContent.includes('claude login'),'missing installed_unauthenticated CLI chip')
+    check(strip.querySelector('[data-cli-id="gemini"][data-auth-state="missing"]'),'missing missing CLI chip')
+    claudeChip.querySelector('button').click()
+    await wait(()=>window.lastCopy==='claude login')
+    window.lastCopy=''
+    // Verify all-ready collapses strip to compact green-dot summary on re-probe, then restore 3-state mock.
+    const origProbe=window.projects.probe
+    window.projects.probe=async()=>({
+      plugins:[{id:'codex',title:'Codex',available:true,authState:'ready',version:'1.2.3',capabilities:['approval']}],
+      profiles:[{id:'codex',name:'Codex 原生配置',adapter:'codex'}],
+      authState:{allReady:true,readyCount:2,unauthenticatedCount:0,missingCount:0,items:[
+        {id:'codex',title:'Codex',authState:'ready'},{id:'dsh',title:'DSH',authState:'ready'}
+      ]}
+    })
+    $('reprobe-btn').click()
+    await wait(()=>strip.dataset.compact==='true' && strip.textContent.includes('全部就绪'))
+    window.projects.probe=origProbe
+    $('reprobe-btn').click()
+    await wait(()=>strip.dataset.compact==='false' && $('probe-ready-count').textContent==='1')
+    const noOverflow = elem => elem.clientWidth>0 && elem.scrollWidth<=elem.clientWidth+1
+    check(noOverflow(document.documentElement) && noOverflow($('onboarding-window')) && noOverflow(strip),
+      'single-screen onboarding overflow at '+innerWidth+'×'+innerHeight)
+    // Governance must stay hidden before any target project is selected.
+    check(document.querySelector('.ob-governance').hidden && document.querySelector('.ob-project-governance-summary').hidden,
+      'governance appeared before target selection')
+    // Expand collapsible advanced drawer to tweak probe/roles/governance.
+    $('ob-toggle-advanced-btn').click()
+    check(!$('ob-advanced-drawer').hidden && !$('ob-panel-2').hidden && $('ob-panel-3').hidden &&
+      $('ob-toggle-advanced-btn').getAttribute('aria-expanded')==='true','advanced drawer did not expand')
+    $('ob-tab-1').click()
+    check(!$('ob-panel-1').hidden && $('ob-panel-2').hidden,'drawer tab 1 did not activate')
     $('ob-tab-1').focus();key($('ob-tab-1'),'ArrowDown')
     check(!$('ob-panel-2').hidden && document.activeElement.id==='ob-tab-2','step arrow did not return focus')
     check($('toggle-module-docs')?.checked===false,'docs toggle must be unchecked by default')
+    check(document.querySelector('.ob-governance').hidden && document.querySelector('.ob-project-governance-summary').hidden,
+      'governance appeared before target selection')
     $('reset-roles-btn').click()
     check($('select-role-supervisor').value==='codex','recommended choice is not a usable profile')
     check($('toggle-module-docs')?.checked===false,'reset should keep docs toggle unchecked')
@@ -911,6 +1005,11 @@ async function exerciseOnboarding() {
     $('select-role-review').dispatchEvent(new Event('change'))
     const summary=document.querySelector('[data-role-card=review] .ob-profile-summary')
     check(/model-two.*high.*只读/.test(summary.textContent),'draft not selectable or incomplete')
+    const fields=[...summary.querySelectorAll('.ob-model-fields__item')].map(row=>[row.querySelector('dt').textContent,row.querySelector('dd').textContent])
+    check(fields.map(row=>row[0]).join('|')==='配置所选模型|继承 CLI 默认|实际报告的模型|权限','model/permission not distinct')
+    check(fields[0][1].includes('model-two') && fields[1][1].startsWith('否') && fields[2][1].startsWith('未知') && fields[3][1]==='只读',
+      'selected model was confused with CLI default or actual report')
+    check(summary.querySelector('.ob-read-only-note').textContent.includes('只读不代表零命令'),'missing read-only explanation')
     summary.querySelector('button').click()
     $('ob-effort').value='xhigh'
     $('ob-profile-editor').requestSubmit()
@@ -918,20 +1017,24 @@ async function exerciseOnboarding() {
     $('select-role-supervisor').value='astra'
     $('select-role-supervisor').dispatchEvent(new Event('change'))
     const supervisor=document.querySelector('[data-role-card=supervisor] .ob-profile-summary')
-    check(/模板模型：gpt-6.3-astra.*项目实际型号尚未核实.*继承本机 CLI 默认模型/.test(supervisor.textContent),'template treated as actual model')
+    check(/配置所选模型未知（模板模型：gpt-6.3-astra）/.test(supervisor.textContent) &&
+      /继承 CLI 默认未知.*实际报告的模型未知/.test(supervisor.textContent),'template treated as actual model')
     supervisor.querySelector('button').click()
     $('ob-effort').value='medium'
     $('ob-profile-editor').requestSubmit()
     check(supervisor.querySelector('.ob-model-warning'),'effort-only edit overwrote template model')
     check(window.fixtureLogs.length===0,'draft saved before entering workbench')
     key($('ob-tab-2'),'3',{altKey:true})
-    check(!$('ob-panel-3').hidden,'Alt+3 did not open directory step')
-    let initCalls=0,rechecked=false
+    check(!$('ob-panel-3').hidden && $('ob-advanced-drawer').hidden,'Alt+3 did not collapse drawer and open directory step')
+    // Verify ≤ 3 clicks direct entry readiness: 1 click on recent repo immediately enables enter button while drawer stays collapsed.
+    document.querySelector('[data-recent-id=alpha]').click()
+    await wait(()=>!$('enter-workbench-btn').disabled && $('ob-advanced-drawer').hidden)
+    let initCalls=0,rechecked=false,rejectInit
     const originalPreflight=window.projects.preflight
     window.projects.initEmpty=async id=>{
       check(id==='scratch','wrong initialization target')
       initCalls++
-      throw Error('fixture init failure')
+      return new Promise((_resolve,reject)=>{rejectInit=reject})
     }
     window.projects.preflight=async id=>{
       check(id==='scratch','wrong empty-folder recheck')
@@ -943,10 +1046,28 @@ async function exerciseOnboarding() {
     await wait(()=>$('preflight-target-dir').textContent.endsWith('scratch'))
     const init=$('init-empty-dir-btn')
     check(!init.hidden && !init.disabled,'empty pick not actionable')
+    const rect=init.getBoundingClientRect(), panel=$('ob-panel-3').querySelector('.ob-panel__scroll').getBoundingClientRect()
+    check(rect.top>=panel.top && rect.left>=0 && rect.bottom<=Math.min(panel.bottom,innerHeight) && rect.right<=innerWidth,
+      'empty-folder CTA outside first screen at '+innerWidth+'×'+innerHeight)
+    check(document.activeElement===init,'empty folder should focus the primary action')
     $('recheck-folder-btn').click()
     await wait(()=>rechecked && !init.hidden && !init.disabled)
     init.click()
-    await wait(()=>initCalls===1 && init.hidden)
+    await wait(()=>initCalls===1 && init.disabled && !$('ob-init-status').parentElement.hidden)
+    check(/正在初始化 Git/.test($('ob-init-status').textContent) && $('ob-init-status').getAttribute('role')==='status',
+      'initialization stage not visible/announced')
+    let cancelledPickerCalls=0
+    const pickBeforeInit=window.projects.pickFolder
+    window.projects.pickFolder=async()=>{cancelledPickerCalls++;return null}
+    check($('step3-browse-btn').disabled,'browse should be unavailable during initialization')
+    $('step3-browse-btn').dispatchEvent(new MouseEvent('click',{bubbles:true}))
+    key(document.activeElement,'o',{ctrlKey:true})
+    await new Promise(r=>setTimeout(r,0))
+    check(cancelledPickerCalls===0 && $('enter-workbench-btn').disabled &&
+      /正在初始化 Git/.test($('ob-init-status').textContent),'cancelled browse attempt invalidated pending init')
+    window.projects.pickFolder=pickBeforeInit
+    rejectInit(Error('fixture init failure'))
+    await wait(()=>init.hidden && /未能确认.*先重新预检/.test($('ob-init-status').textContent))
     init.click()
     check(initCalls===1,'failed initialization reused the pick')
     window.projects.preflight=originalPreflight
@@ -955,7 +1076,35 @@ async function exerciseOnboarding() {
     $('copy-nongit-cmd-btn').click()
     check(window.lastCopy.includes('cd /d "C:\\test\\scratch"') && window.lastCopy.includes('git init -b main') &&
       window.lastCopy.includes('git commit --allow-empty'),'missing init commands')
-    $('ob-tab-2').click()
+    const pick=window.projects.pickFolder
+    window.projects.pickFolder=async()=>({id:'scratch',name:'Scratch',path:'C:\\test\\scratch',validDir:true,isGit:false,status:'non-git',canInitEmpty:true})
+
+    const readyScratch={...await originalPreflight('alpha'),id:'scratch',name:'Scratch',path:'C:\\test\\scratch',repoState:'ready'}
+    let completeInit, pendingRechecks=0, writes=0
+    window.projects.initEmpty=async id=>{
+      check(id==='scratch','wrong successful init target')
+      writes++
+      return new Promise(resolve=>{completeInit=()=>resolve(readyScratch)})
+    }
+    window.projects.preflight=async id=>{pendingRechecks++;return {...readyScratch,id}}
+    $('step3-browse-btn').click()
+    await wait(()=>!init.hidden && !init.disabled)
+    init.click()
+    await wait(()=>typeof completeInit==='function')
+    check($('recheck-folder-btn').disabled,'read-only recheck should be unavailable during initialization')
+    $('recheck-folder-btn').dispatchEvent(new MouseEvent('click',{bubbles:true}))
+    init.dispatchEvent(new MouseEvent('click',{bubbles:true}))
+    await new Promise(r=>setTimeout(r,0))
+    check(pendingRechecks===0 && writes===1 && $('enter-workbench-btn').disabled &&
+      /正在初始化 Git/.test($('ob-init-status').textContent),'same-folder preflight or duplicate click displaced pending init')
+    completeInit()
+    await wait(()=>/Git 初始化完成/.test($('ob-init-status').textContent))
+    check(!$('enter-workbench-btn').disabled && !$('step3-browse-btn').disabled,'successful initialization did not unlock folder controls')
+    window.projects.preflight=originalPreflight
+    const preview=document.querySelector('.ob-project-governance-summary')
+    check(!preview.hidden && /新项目默认治理.*审查.*运行守护.*自动送审/.test(preview.textContent),'eligible folder not showing governance defaults')
+    window.projects.pickFolder=pick
+    $('ob-toggle-advanced-btn').click()
     $('ob-pick-project').click()
     await wait(()=>$('ob-project-state').textContent.includes('beta'))
     const toggle = k=>$('toggle-module-'+k)
@@ -974,10 +1123,10 @@ async function exerciseOnboarding() {
     $('ob-tab-3').click()
     $('enter-workbench-btn').click()
     check($('enter-workbench-btn').disabled && !window.fixtureLogs.length,'bypassed drift confirmation')
-    $('ob-tab-2').click()
+    $('ob-toggle-advanced-btn').click()
     $('step2-next-btn').click()
     check(!$('enter-workbench-btn').disabled,'confirmation did not restore entry')
-    $('ob-tab-2').click()
+    $('ob-toggle-advanced-btn').click()
     toggle('docs').click()
     $('ob-new-profile').click()
     check([...$('ob-model').list.options].some(v=>v.value==='project-model'),'missing project models')
@@ -988,8 +1137,7 @@ async function exerciseOnboarding() {
     check($('step3-picked-name').textContent==='Alpha <example>'&&!document.querySelector('example'),'project name was not rendered as text')
     check($('preflight-check-list').textContent.includes('普通派发与发布需先切回命名分支'),'missing branch guidance')
     check(/可读取：是可派发：否可发布：否/.test($('ob-capabilities').textContent),'wrong capabilities')
-    const noOverflow = elem => elem.clientWidth>0 && elem.scrollWidth<=elem.clientWidth+1
-    $('ob-tab-2').click()
+    $('ob-toggle-advanced-btn').click()
     check(noOverflow(document.querySelector('.ob-governance')) && noOverflow($('ob-panel-2').firstElementChild),'governance overflow')
     check(toggle('review').checked && toggle('watchdog').checked && toggle('autoQualityReview').checked &&
       !toggle('git').checked && !toggle('docs').checked && !toggle('routing').checked,'wrong new project defaults or leaked draft')
@@ -1003,7 +1151,7 @@ async function exerciseOnboarding() {
     $('ob-tab-3').click()
     document.querySelector('[data-recent-id=alpha]').click()
     await wait(()=>!$('preflight-nongit-guide').hidden && !$('enter-workbench-btn').disabled)
-    $('ob-tab-2').click()
+    $('ob-toggle-advanced-btn').click()
     toggle('routing').click()
     toggle('review').click()
     toggle('autoQualityReview').click()
@@ -1014,20 +1162,42 @@ async function exerciseOnboarding() {
     check(!toggle('review').checked && !toggle('autoQualityReview').checked && toggle('routing').checked,'first commit discarded settings')
     $('enter-workbench-btn').click()
     await wait(()=>!$('baton-project-topbar').hidden)
-    await wait(()=>document.querySelector('.ao-empty .ao-supervisor-guide'))
-    const guide=document.querySelector('.ao-empty .ao-supervisor-guide')
-    const center=el=>{const rect=el.getBoundingClientRect();return (rect.left+rect.right)/2}
-    const copy=guide.querySelector('button')
-    check(noOverflow(guide) && noOverflow(guide.parentElement) && noOverflow(document.documentElement) && noOverflow($('baton-project-topbar')),
-      'workbench overflow at '+innerWidth)
-    for(const elem of [guide,guide.parentElement.querySelector('.ao-empty__title'),guide.nextElementSibling]) {
-      check(Math.abs(center(copy)-center(elem))<=1,'misaligned CTA at '+innerWidth)
+    await wait(()=>document.querySelector('.ao-empty--workbench .ao-empty-flow'))
+    // M22-02: Verify 0-task workbench empty state, + 手动建单 ghost downgrade, 4-step diagram, sole solid primary CTA, and 3-step onboarding card.
+    const manualBtn=document.querySelector('.ao-wb-manual-create')
+    check(manualBtn && manualBtn.textContent.trim()==='+ 手动建单' && manualBtn.classList.contains('ao-btn--ghost') &&
+      !manualBtn.classList.contains('ao-btn--primary'),'queue create button not downgraded to + 手动建单 ghost')
+    const queueEmpty=document.querySelector('.ao-empty--queue')
+    check(queueEmpty && queueEmpty.textContent.includes('暂无任务') && queueEmpty.textContent.includes('把启动指令发给 AI 后任务会自动出现在这里'),
+      'left queue 0-task empty copy mismatch')
+    const wbEmpty=document.querySelector('.ao-empty--workbench')
+    const flow=wbEmpty.querySelector('.ao-empty-flow')
+    const flowSteps=[...flow.querySelectorAll('.ao-empty-flow__step')]
+    check(flowSteps.length===4,'expected 4 static workflow steps')
+    if (innerWidth<=1024) {
+      const cols=getComputedStyle(flow).gridTemplateColumns.trim().split(/\s+/).length
+      check(cols===2,'4-step diagram must switch to 2x2 grid below 760px container width, got '+cols)
     }
-    copy.click()
-    await wait(()=>window.lastCopy.includes('BatonOps') && window.lastCopy.includes('C:\\test\\alpha'))
-    $('nav-profiles').click()
+    check(noOverflow(wbEmpty) && noOverflow(wbEmpty.parentElement) && noOverflow(document.documentElement) && noOverflow($('baton-project-topbar')),
+      'workbench overflow at '+innerWidth+'×'+innerHeight)
+    const copyBtn=wbEmpty.querySelector('.ao-empty-copy-btn')
+    check(copyBtn && copyBtn.classList.contains('ao-btn--primary'),'empty stage primary CTA missing')
+    check(!$('topbar-open-supervisor').classList.contains('ao-btn--primary'),'topbar copy button should demote to outline during 0-task empty state')
+    const guideCard=wbEmpty.querySelector('.ao-empty-guide-card')
+    check(guideCard && guideCard.textContent.includes('① 已选项目') && guideCard.textContent.includes('② 复制指令发给 AI') && guideCard.textContent.includes('③ 观察进度与合入'),
+      '3-step onboarding card missing')
+    copyBtn.click()
+    await wait(()=>window.lastCopy.includes('C:\\test\\alpha') && window.lastCopy.includes('C:\\tool') && window.lastCopy.split('\n').length===6)
+    await wait(()=>document.querySelector('.ao-empty-copy-btn__label')?.textContent==='✓ 已复制 6 行')
+    const step2=document.querySelectorAll('.ao-empty-step')[1]
+    check(step2?.dataset.stepState==='done' && step2.textContent.includes('✓'),'step 2 did not mark done after copy')
+    document.querySelector('.ao-empty-guide-card__close').click()
+    check(!document.querySelector('.ao-empty-guide-card'),'3-step card did not close')
+    $('nav-settings').click()
     const dialog = $('dialog')
     const action = name=>[...dialog.querySelectorAll('button')].find(b=>b.textContent===name)
+    await wait(()=>dialog.open && dialog.textContent.includes('普通工单待验收时自动送质量审查'))
+    $('nav-profiles').click()
     await wait(()=>action('新建执行配置'))
     action('新建执行配置').click()
     const model = dialog.querySelector('input[list="profile-models"]')
@@ -1042,9 +1212,7 @@ async function exerciseOnboarding() {
     check(dialog.textContent.includes('是否想输入') && model.value==='deepseel-custom','warning overwrote model')
     dialog.close()
     $('nav-settings').click()
-    await wait(()=>action('运行与额度策略 · 自动送质量审查'))
-    action('运行与额度策略 · 自动送质量审查').click()
-    await wait(()=>dialog.textContent.includes('普通工单待验收时自动送质量审查'))
+    await wait(()=>dialog.open && dialog.textContent.includes('普通工单待验收时自动送质量审查'))
     const auto=[...dialog.querySelectorAll('label')].find(n=>n.textContent.includes('普通工单待验收')).querySelector('input')
     check(auto.checked && !auto.disabled,'policy switch unavailable')
     auto.click()
@@ -1072,6 +1240,16 @@ async function exerciseOnboarding() {
     await wait(()=>$('project-notices').textContent.includes('撤销'))
     ;[...$('project-notices').querySelectorAll('button')].find(b=>b.textContent==='撤销').click()
     await wait(()=>$('switcher-project-list').textContent.includes('Beta'))
+    key(document.activeElement,'Escape')
+    await wait(()=>$('project-switcher-popover').hidden && $('onboarding-window').hidden)
+    let ctrlOPicks=0
+    const origCtrlOPick=window.projects.pickFolder
+    window.projects.pickFolder=async()=>{ctrlOPicks++;return null}
+    key(document.body,'o',{ctrlKey:true})
+    await wait(()=>!$('onboarding-window').hidden && ctrlOPicks===1)
+    window.projects.pickFolder=origCtrlOPick
+    key(document.body,'Escape')
+    await wait(()=>$('onboarding-window').hidden)
     check(window.uiErrors.length===0,window.uiErrors.join('; '))
     result.textContent='PASS'
   } catch(e){result.textContent='FAIL '+e.message}
@@ -1107,11 +1285,11 @@ test('Chromium exercises reference onboarding and switcher with synthetic IPC (l
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(()=>{server.closeAllConnections();server.close()})
-  for(const theme of ['light','dark']) for(const width of [1024,1280,1440]) {
+  for(const theme of ['light','dark']) for(const [width,height] of [[1024,640],[1340,850]]) {
     const profile=path.join(root,theme+width)
     const proc=spawn(process.env.AO_TEST_BROWSER,[
       '--headless','--disable-gpu','--disable-extensions','--disable-background-networking',
-      '--no-first-run','--disable-sync','--user-data-dir='+profile,'--window-size='+width+',800',
+      '--no-first-run','--disable-sync','--force-device-scale-factor=1','--user-data-dir='+profile,'--window-size='+width+','+height,
       ...(theme==='dark'?['--force-dark-mode']:[]),'--virtual-time-budget=15000','--dump-dom',
       'http://127.0.0.1:'+server.address().port+'/index.html'
     ],{stdio:['ignore','pipe','pipe'],windowsHide:true,env:{...process.env,TEMP:root,TMP:root}})

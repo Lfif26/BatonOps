@@ -1,3 +1,5 @@
+import { loadMilestones, MILESTONE_PLAN_PATH } from './milestones.ts'
+import { guardedPlan, MANAGED_COPY_PATH, type OwnershipView, type PlanOwnership } from './milestone-ownership.ts'
 import { realpathSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -67,6 +69,7 @@ export interface RelatedTaskBrief {
 }
 
 export interface ProjectBrief {
+  milestones?: {ownership: OwnershipView}
   version: 1
   generatedAt: string
   projectName: string
@@ -80,6 +83,8 @@ export interface ProjectBrief {
 }
 
 export interface BuildProjectBriefInput {
+  plan?: ReturnType<typeof milestoneBrief>
+  planOwnership?: OwnershipView
   cwd: string
   projectRoot?: string
   previousCwd?: string
@@ -339,8 +344,24 @@ function parseStatus(raw: string): ProjectChange[] {
   return result
 }
 
+// 服务端仅交付已核验的路径增量。用同一次受控读取的 blob ID 比较固定提交，
+// 不把正文、哈希或可信归属记录传给 CLI，也不让 Git 重新打开工作树计划。
+export function milestoneBrief(root: string, record?: PlanOwnership): {
+  ownership: OwnershipView; head?: string | null; change?: ProjectChange
+} {
+  const head = record ? inspectGitBaseline(root).head : null
+  const {ownership, blobId} = guardedPlan(root, record, false, head?.length === 64 ? 'sha256' : 'sha1')
+  if (!record || !blobId) return {ownership}
+  const file = record.path
+  const entry = head ? attempt(root, ['ls-tree', '-z', head, '--', file]).value : ''
+  if (entry === null) return {ownership}
+  const original = /^\d+ blob ([0-9a-f]+)\t/.exec(entry)?.[1]
+  if (original === blobId) return {ownership}
+  return {ownership, head, change: {path: file, status: entry ? 'M' : '??', source: 'working-tree'}}
+}
+
 function compareBaselines(cwd: string, current: GitBaseline, previousCwd: string | undefined,
-  previousRef: string | null | undefined, maxChanges: number): ProjectChangeSet {
+  previousRef: string | null | undefined, maxChanges: number, planChange?: ProjectChange): ProjectChangeSet {
   const limit = Math.max(5, Math.min(200, Math.trunc(maxChanges) || PROJECT_BRIEF_LIMITS.changes))
   const previousFromCwd = previousCwd ? inspectGitBaseline(previousCwd) : null
   const from = (previousFromCwd?.available && previousFromCwd.head
@@ -361,7 +382,11 @@ function compareBaselines(cwd: string, current: GitBaseline, previousCwd: string
     reason = '首轮没有上一 Git 基线，增量只列当前工作树的未提交变化。'
   }
 
-  const status = attempt(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--no-renames'])
+  // 显式入口索引只列路径。工作树状态检查可能为比较内容而打开文件。
+  const exclusions = [MILESTONE_PLAN_PATH, MANAGED_COPY_PATH]
+  if (planChange) changes.push(planChange)
+  const status = attempt(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=normal',
+    '--no-renames', '--', ...exclusions.map(file => ':(top,exclude,icase)' + file)])
   if (status.value != null) {
     for (const item of parseStatus(status.value)) {
       if (!changes.some(existing => existing.path === item.path)) changes.push(item)
@@ -388,8 +413,12 @@ export function buildProjectBrief(input: BuildProjectBriefInput): ProjectBrief {
   const cwd = path.resolve(input.cwd)
   const baseline = inspectGitBaseline(cwd)
   const projectRoot = canonical(input.projectRoot || baseline.root || cwd)
+  const ownership = input.plan?.ownership ?? input.planOwnership ?? loadMilestones(projectRoot, [], {enforceOwnership:true}).ownership!
+  const planChange = !path.relative(projectRoot, baseline.root) && input.plan?.head === baseline.head
+    ? input.plan.change : undefined
   return {
     version: 1,
+    milestones: {ownership},
     generatedAt: new Date().toISOString(),
     projectName: path.basename(projectRoot) || '项目',
     projectRoot,
@@ -399,7 +428,7 @@ export function buildProjectBrief(input: BuildProjectBriefInput): ProjectBrief {
       index: buildEntryIndex(cwd, baseline, input.maxEntries ?? PROJECT_BRIEF_LIMITS.entries),
     }),
     changes: compareBaselines(cwd, baseline, input.previousCwd, input.previousRef,
-      input.maxChanges ?? PROJECT_BRIEF_LIMITS.changes),
+      input.maxChanges ?? PROJECT_BRIEF_LIMITS.changes, planChange),
     relatedTasks: (input.relatedTasks ?? []).slice(0, PROJECT_BRIEF_LIMITS.relatedTasks),
     limits: PROJECT_BRIEF_LIMITS,
   }
@@ -523,14 +552,18 @@ function composeBudgetedSection(header: string[], blocks: BriefBlock[], footer: 
   return bounded(header.join('\n'), headerBudget) + '\n…\n' + tail
 }
 
+export const ENGINEERING_BRIEF='遵循项目规则和用户指示，核对目标、位置、已有改动和验收条件。从正常入口验证最小结果，先在授权内查证，只问影响做法的问题。局部核对行为，跨接口验证成功和失败，高风险写入先核对象、权限和恢复条件。保留首错，超时先查结果再重试。BatonOps 正常流程通过后默认由调度自动本地提交并合入。保留已有手动限制，用户要求手工验收或禁止合入时在合入前停下。分别报告验证、合入和发布结果。'
+
 export function formatProjectBrief(brief: ProjectBrief): string {
   return [
     '项目导览 · ' + brief.projectName,
     '工作树  ' + brief.worktree,
     baselineLine(brief),
+    ...(brief.milestones ? ['里程碑  ' + brief.milestones.ownership.status] : []),
     ...indexLines(brief),
     ...changeLines(brief),
     ...relatedLines(brief),
+    ENGINEERING_BRIEF,
   ].join('\n')
 }
 
@@ -614,6 +647,7 @@ export function buildWorkerPrompt(input: WorkerPromptInput): string {
   const deepseek = input.adapter?.trim().toLowerCase() === 'dsh' ||
     [input.model, input.profileId].some(value => value && /deepseek|codex-ds/i.test(value))
   const policies = [
+    ENGINEERING_BRIEF,
     WORKER_TEST_POLICY,
     input.isolation === 'shared-readonly' ? '' : WORKER_COMMIT_POLICY,
     deepseek ? '' : WORKER_SUBAGENT_POLICY,

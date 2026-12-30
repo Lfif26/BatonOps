@@ -4,6 +4,7 @@ import { mkdtemp, realpath, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { callManaged } from '../../src/managed-baton-tools.mjs'
 import { join, resolve } from 'node:path'
+import { redactForStorage, redactText } from '../../src/snapshot-summary.ts'
 import type { Adapter, RunContext } from '../../src/contracts.ts'
 import { inspect, localFile } from './runtime.ts'
 import { bridgePresent, prepareBridge } from './bridge.ts'
@@ -36,7 +37,7 @@ const adapter: Adapter = {
       const diagnostics = [{level:'info',message:'桌面账户 '+(status.account?'已配置':'未检测到')+'；官方 API '+(status.api?'已配置':'未检测到')+'。'}]
       diagnostics.push({level:bridgePresent()?'info':'warning',message:bridgePresent()?'已发现 DSH 费用桥，运行时检查连接。':'DSH 费用桥尚未就绪。'})
       return {available:configured,version:status.version,message:config.provider+' / '+config.model+' / '+config.mode,capabilities,diagnostics}
-    } catch(e) { return {available:false,capabilities:[],message:(e as Error).message} }
+    } catch(e) { return {available:false,capabilities:[],message:redactText((e as Error).message)} }
   },
   async run(ctx:RunContext) {
     if (ctx.signal.aborted) throw cancelled()
@@ -55,7 +56,7 @@ const adapter: Adapter = {
     let lastError:Error | undefined
     let submissions = Promise.resolve()
     const controls = interactions(ctx,p=>rpc!.write(p))
-    const emit = (type:'activity'|'assistant'|'diagnostic'|'quota',message:string) => ctx.emit({type,message,sessionId})
+    const emit = (type:'activity'|'assistant'|'diagnostic'|'quota',message:string) => ctx.emit({type,message:redactForStorage(message),sessionId})
     function packet(p:Packet) {
       const data = p.params ?? {}
       if (p.id !== undefined) {
@@ -72,7 +73,7 @@ const adapter: Adapter = {
       }
       if (p.method!=='session.event') return
       const team = teamEvent(sessionId,data)
-      if (team) { ctx.emit(team); return }
+      if (team) { ctx.emit({...team,message:redactForStorage(team.message)}); return }
       const {type, data:body={}} = data.event ?? {}
       controls.observe(type,body)
       if (type==='turn/start' && toolArmed) toolLive=true
@@ -90,7 +91,7 @@ const adapter: Adapter = {
         const tool=typeof body.name==='string' && /^[\w.:-]{1,80}$/.test(body.name) ? ' · '+body.name : ''
         const phase=type==='tool/call'?'正在调用工具'+tool:type==='tool/result'?'工具已返回'+tool:
           type==='step/start'?'模型处理中':'回合已开始'
-        ctx.emit({type:'activity',sessionId,message:phase,data:{phase:type}})
+        ctx.emit({type:'activity',sessionId,message:redactForStorage(phase),data:{phase:type}})
       } else if (typeof type==='string' && /^(?:tool|turn|step|approval)\//.test(type)) {
         // Never forward raw tool arguments, stdin, output or authorization headers.
         emit('activity',type)
@@ -197,12 +198,12 @@ const adapter: Adapter = {
       if (finish!=='completed') throw lastError ?? new Error('DSH 缺少已完成的回合终态。')
       if (bridgeActive) await bridge?.snapshot()
       if (ctx.signal.aborted) throw cancelled()
-      return {text,sessionId}
+      return {text:redactText(text),sessionId}
     } catch(e) {
       if (ctx.signal.aborted) throw cancelled()
       const err=lastError ?? e as Error
       if ('code' in err && (err.code==='QUOTA' || err.code==='RATE_LIMIT')) emit('quota',err.message)
-      throw Object.assign(new Error(phase+' · '+err.message), 'code' in err ? {code:err.code} : {})
+      throw Object.assign(new Error(phase+' · '+redactText(err.message)), 'code' in err ? {code:err.code} : {})
     } finally {
       accepting=false
       toolArmed=toolLive=false

@@ -1,8 +1,21 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {readFileSync} from 'node:fs'
+import {mkdtemp, rm, writeFile} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {Core} from '../../src/core.ts'
+import {Registry} from '../../src/registry.ts'
+import {git} from '../../src/git.ts'
+import {initializePublication} from '../../src/repository-verification.ts'
+import {MAX_STDERR_LINE_CHARS, StderrRedactor} from '../../plugins/acp/protocol.ts'
+import {setTimeout as delay} from 'node:timers/promises'
 import {buildSnapshotSummary,buildSnapshotDelta,selectTaskDetail,snapshotCursor} from '../../src/snapshot-summary.ts'
+import acpAdapter from '../../plugins/acp/adapter.ts'
+import {viewCommand} from '../bridge.mjs'
+import {verifyPending} from '../intervention-main.mjs'
 import {createApprovalInboxView} from './approval-inbox-view.js'
+import {createTaskDetailDrawer,textValue} from './task-detail-drawer.js'
 import {createWatchdogView} from './watchdog-view.js'
 
 const flush = async () => {for (let i=0;i<100;i++) await Promise.resolve()}
@@ -17,8 +30,11 @@ class El {
     this.dataset = {}
     this.hidden = false
     this.disabled = false
+    this.open = false
     this.own = ''
   }
+  showModal() {this.open = true}
+  close() {this.open = false;this.handlers.get('close')?.({preventDefault(){},stopPropagation(){}})}
   get lastElementChild() {return this.children.filter(c => c instanceof El).at(-1)}
   get textContent() {return this.own+this.children.map(c => typeof c === 'string' ? c : c.textContent).join('')}
   set textContent(v) {this.replaceChildren();this.own = String(v)}
@@ -519,3 +535,824 @@ test('governance components avoid DOM HTML parsers, style mutation, external mar
     assert.doesNotMatch(src,/\b(?:innerHTML|outerHTML|insertAdjacentHTML|setInterval|setTimeout)\b|\.style\s*[.[]|https?:\/\//)
   }
 })
+test('待我处理统一统计待答请求、人工验收和阻塞，排除自动执行与返工',async () => {
+  const {inboxAttention} = await import('../m11-workspace.js')
+  const summary = {
+    pendingRequests:[{taskId:'a'},{taskId:'b'},{expired:true},{answerable:false}],
+    runs:[
+      {id:'R-rev-live',taskId:'T-rev-child',status:'running',live:true},
+      {id:'R-rev-done',taskId:'T-rev-done-child',status:'succeeded',live:false},
+      {id:'R-group',taskId:'T-group-sub',parentId:'T-group-parent',kind:'worker',status:'running',live:true},
+    ],
+    tasks:[
+      {id:'a',status:'blocked'},
+      {id:'c',status:'blocked'},
+      {id:'d',status:'review'},
+      {id:'e',status:'running'},
+      // 自动审查步骤仍在运行：排除
+      {id:'f',status:'review',workflow:[{id:'s1',moduleId:'review',status:'running',childTaskId:'T-rev-child',childRunId:'R-rev-live'}]},
+      {id:'T-rev-child',kind:'review',sourceTaskId:'f',status:'running'},
+      // 自动审查步骤已结束到达人工决策点：保留
+      {id:'g',status:'review',workflow:[{id:'s2',moduleId:'review',status:'done',childTaskId:'T-rev-done-child',childRunId:'R-rev-done'}]},
+      {id:'T-rev-done-child',kind:'review',sourceTaskId:'g',status:'done'},
+      // 关联返工子单处于活跃态（queued / starting / running）：排除父单
+      {id:'h-queued',status:'review'},
+      {id:'h-rework-q',sourceTaskId:'h-queued',parentId:'h-queued',title:'返工 · h-queued',status:'queued'},
+      {id:'h-starting',status:'review'},
+      {id:'h-rework-s',parentId:'h-starting',title:'返工 · h-starting',status:'starting'},
+      {id:'h-running',status:'review'},
+      {id:'h-rework-r',parentId:'h-running',kind:'repair',status:'running'},
+      // 返工子单已结束：父单重新进入待处理
+      {id:'h-done',status:'review'},
+      {id:'h-rework-d',sourceTaskId:'h-done',parentId:'h-done',title:'返工 · h-done',status:'done'},
+      // 普通分组子单运行不应误隐藏父单
+      {id:'T-group-parent',status:'review'},
+      {id:'T-group-sub',parentId:'T-group-parent',kind:'worker',title:'普通子任务',status:'running'},
+    ],
+  }
+  assert.equal(inboxAttention(summary).count,7)
+  assert.deepEqual(inboxAttention(summary).tasks.map(t=>t.id),['c','d','g','h-done','T-group-parent'])
+})
+
+test('P1-03: 真实 ACP 审批请求经快照投影后在收件箱与任务详情抽屉完整展示并双向映射回原生 optionId',async () => {
+  const dir = await mkdtemp(join(tmpdir(),'ao-p103-acp-'))
+  const serverPath = join(dir,'mock-acp-approval.cjs')
+  const serverCode = String.raw`
+const send = obj => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...obj})+'\n')
+let reqId = 100
+const waiters = new Map()
+const ask = (method, params) => new Promise((resolve, reject) => {
+  const id = ++reqId
+  waiters.set(id, {resolve, reject})
+  send({id, method, params})
+})
+const options = [
+  {optionId:'allow-once', name:'Allow once', kind:'allow_once'},
+  {optionId:'allow-always', name:'Allow always', kind:'allow_always'},
+  {optionId:'reject-once', name:'Reject once', kind:'reject_once'},
+  {optionId:'reject-always', name:'Reject always', kind:'reject_always'},
+]
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', chunk => {
+  buf += chunk
+  for (let idx = buf.indexOf('\n'); idx !== -1; idx = buf.indexOf('\n')) {
+    const line = buf.slice(0, idx).replace(/\r$/, '')
+    buf = buf.slice(idx + 1)
+    if (!line.trim()) continue
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') {
+      send({id:msg.id, result:{protocolVersion:1, agentCapabilities:{sessionCapabilities:{close:true}}}})
+    } else if (msg.method === 'session/new') {
+      send({id:msg.id, result:{sessionId:'acp-p103-session', modes:{currentModeId:'default', availableModes:[{id:'default'}]}}})
+    } else if (msg.method === 'session/set_mode' || msg.method === 'session/close') {
+      send({id:msg.id, result:{}})
+    } else if (msg.method === 'session/prompt') {
+      (async () => {
+        const out = []
+        for (const step of ['inbox-allow','inbox-reject','inbox-cancel','drawer-allow','drawer-session']) {
+          const reply = await ask('session/request_permission', {
+            sessionId:'acp-p103-session',
+            toolCall:{toolCallId:'tc-'+step, title:'Write '+step+'.ts', kind:'edit', rawInput:{CommandLine:'edit '+step+'.ts'}},
+            options,
+          })
+          out.push({step, reply})
+        }
+        send({method:'session/update', params:{sessionId:'acp-p103-session', update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:JSON.stringify(out)}}}})
+        send({id:msg.id, result:{stopReason:'end_turn'}})
+      })().catch(err => send({id:msg.id, error:{code:-32603, message:err.message}}))
+    } else if (msg.id !== undefined && waiters.has(msg.id)) {
+      const w = waiters.get(msg.id)
+      waiters.delete(msg.id)
+      if (msg.error) w.reject(new Error(msg.error.message))
+      else w.resolve(msg.result)
+    }
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`
+  await writeFile(serverPath, serverCode, 'utf8')
+  const controller = new AbortController()
+  let runPromise
+  try {
+    let seqNo = 0
+    let controls = {}
+    let pending = []
+    let events = []
+    const sent = []
+    const waiters = []
+    const waitApproval = () => new Promise(resolve => {
+      if (pending.length) resolve(pending[0])
+      else waiters.push(resolve)
+    })
+
+    const profile = {
+      id:'P-acp',
+      name:'ACP Worker',
+      adapter:'acp',
+      acpPreset:'custom',
+      acpBin:process.execPath,
+      acpArgs:JSON.stringify([serverPath]),
+      permissionMode:'workspace-write',
+      approvalsReviewer:'user',
+    }
+    runPromise = acpAdapter.run({
+      cwd:dir,
+      prompt:'p1-03 cross-module test',
+      profile,
+      signal:controller.signal,
+      bind(c) { controls = c },
+      emit(ev) {
+        const nextSeq = ++seqNo
+        events.push({seq:nextSeq, type:ev.type, taskId:'T-acp', runId:'R-acp', at:date, message:ev.message, data:ev.data})
+        if (ev.type === 'approval') {
+          const req = {...ev.data, requestId:String(ev.data.requestId), question:ev.message, kind:'approval'}
+          pending = [req]
+          while (waiters.length) waiters.shift()(req)
+        }
+      },
+    })
+
+    const state = {projectMode:'workspace-write', profileMode:'workspace-write'}
+    const source = () => ({
+      epoch:'project-acp-p103',
+      project:{id:'p-acp', path:'C:\\SyntheticOnly', permissionMode:state.projectMode},
+      tasks:[{id:'T-acp', title:'ACP 审批联动', status:'running', revision:1}],
+      runs:[{
+        id:'R-acp', taskId:'T-acp', live:true, status:'waiting_user', sessionId:'acp-p103-session',
+        adapter:'acp', cwd:'C:\\SyntheticOnly\\worktree',
+        profile:{...profile, permissionMode:state.profileMode},
+        pendingRequests:pending,
+      }],
+      events,
+      highWaterSeq:seqNo,
+    })
+
+    const rpc = (method, params) => {
+      if (method === 'snapshot.summary') {
+        const summary = viewCommand('snapshot.summary', buildSnapshotSummary(source(), {recentEventLimit:params.recentEventLimit ?? 20}))
+        return {...summary, cursor:snapshotCursor(summary)}
+      }
+      if (method === 'snapshot.delta') {
+        const next = viewCommand('snapshot.delta', buildSnapshotDelta(source(), params.cursor, {recentEventLimit:20}))
+        return {...next, nextCursor:snapshotCursor(buildSnapshotSummary(source(), {recentEventLimit:20}))}
+      }
+      if (method === 'snapshot.taskDetail') {
+        return viewCommand('snapshot.taskDetail', selectTaskDetail(source(), params.id, params))
+      }
+      if (method === 'watchdog.state') return {readOnly:true, status:'ok', entries:[]}
+      assert.fail('Unexpected RPC ' + method)
+    }
+
+    const answerRpc = async (method, params) => {
+      assert.equal(method, 'run.answer')
+      verifyPending(source(), params)
+      sent.push(params)
+      pending = pending.filter(r => r.requestId !== params.requestId)
+      await controls.answer(params.requestId, params.value)
+      events.push({seq:++seqNo, type:'user.answered', taskId:'T-acp', runId:'R-acp', at:date, message:'已答复', data:{requestId:params.requestId}})
+      return {applied:true}
+    }
+
+    // 1. Approval Inbox: allow-once ('允许一次'), reject ('拒绝'), cancel ('取消') + read-only guard
+    const inboxContainer = mount()
+    const inbox = createApprovalInboxView({container:inboxContainer, call:rpc, onAction:answerRpc})
+
+    await waitApproval()
+    // Verify read-only mode disables BOTH 允许一次 and 本会话允许
+    state.projectMode = 'read-only'
+    await inbox.refresh()
+    assert.equal(button(inboxContainer,'允许一次').disabled, true)
+    assert.equal(button(inboxContainer,'本会话允许').disabled, true)
+    assert.equal(button(inboxContainer,'拒绝').disabled, false)
+    assert.equal(button(inboxContainer,'取消').disabled, false)
+
+    // Switch back to workspace-write and approve once
+    state.projectMode = 'workspace-write'
+    await inbox.refresh()
+    assert.equal(button(inboxContainer,'允许一次').disabled, false)
+    assert.equal(button(inboxContainer,'本会话允许').disabled, false)
+    assert.equal(button(inboxContainer,'拒绝').disabled, false)
+    assert.equal(button(inboxContainer,'取消').disabled, false)
+    await button(inboxContainer,'允许一次').fire('click')
+    await button(inboxContainer,'确认允许一次').fire('click')
+
+    // Second request: reject
+    await waitApproval()
+    await inbox.refresh()
+    await one(inboxContainer, x => x.getAttribute('role') === 'option' && x.dataset.terminal === 'false').fire('click')
+    await button(inboxContainer,'拒绝').fire('click')
+    await button(inboxContainer,'确认拒绝').fire('click')
+
+    // Third request: cancel
+    await waitApproval()
+    await inbox.refresh()
+    await one(inboxContainer, x => x.getAttribute('role') === 'option' && x.dataset.terminal === 'false').fire('click')
+    await button(inboxContainer,'取消').fire('click')
+    await button(inboxContainer,'确认取消').fire('click')
+    inbox.destroy()
+
+    // 2. Task Detail Drawer + main-process verifyPending(): allow-once, session allow, and project/run read-only guard
+    const drawerContainer = mount()
+    const drawer = createTaskDetailDrawer({container:drawerContainer, call:rpc, onAction:answerRpc})
+
+    const fourthReq = await waitApproval()
+
+    // 2a. Run read-only blocks both accept and acceptForSession in drawer & main process
+    state.projectMode = 'workspace-write'
+    state.profileMode = 'read-only'
+    await drawer.open('T-acp')
+    assert.equal(button(drawerContainer,'允许一次').disabled, true)
+    assert.equal(button(drawerContainer,'本会话允许').disabled, true)
+    assert.equal(button(drawerContainer,'拒绝').disabled, false)
+    assert.equal(button(drawerContainer,'取消').disabled, false)
+    for (const blocked of ['accept', 'allowed-once', 'acceptForSession']) {
+      assert.throws(() => verifyPending(source(), {id:'R-acp', requestId:fourthReq.requestId, value:blocked}), /只读执行无法允许/)
+    }
+    verifyPending(source(), {id:'R-acp', requestId:fourthReq.requestId, value:'decline'})
+    verifyPending(source(), {id:'R-acp', requestId:fourthReq.requestId, value:'cancelled'})
+
+    // 2b. Project switched to read-only (while Run remains workspace-write) blocks accept & acceptForSession in drawer & main process
+    state.profileMode = 'workspace-write'
+    state.projectMode = 'read-only'
+    await drawer.open('T-acp')
+    assert.equal(button(drawerContainer,'允许一次').disabled, true)
+    assert.equal(button(drawerContainer,'本会话允许').disabled, true)
+    assert.equal(button(drawerContainer,'拒绝').disabled, false)
+    assert.equal(button(drawerContainer,'取消').disabled, false)
+    for (const blocked of ['accept', 'allowed-once', 'acceptForSession']) {
+      assert.throws(() => verifyPending(source(), {id:'R-acp', requestId:fourthReq.requestId, value:blocked}), /只读执行无法允许/)
+    }
+    verifyPending(source(), {id:'R-acp', requestId:fourthReq.requestId, value:'decline'})
+    verifyPending(source(), {id:'R-acp', requestId:fourthReq.requestId, value:'cancelled'})
+
+    // 2c. Project switches to read-only AFTER drawer opened: submit re-verification blocks both accept and acceptForSession
+    state.projectMode = 'workspace-write'
+    await drawer.open('T-acp')
+    assert.equal(button(drawerContainer,'允许一次').disabled, false)
+    assert.equal(button(drawerContainer,'本会话允许').disabled, false)
+    state.projectMode = 'read-only'
+    const sentBeforeStale = sent.length
+    await button(drawerContainer,'允许一次').fire('click')
+    assert.equal(sent.length, sentBeforeStale)
+    assert.match(drawerContainer.textContent, /已变化或失效/)
+    await button(drawerContainer,'本会话允许').fire('click')
+    assert.equal(sent.length, sentBeforeStale)
+
+    // 2d. Switch back to workspace-write and complete drawer allow-once -> allow-once
+    state.projectMode = 'workspace-write'
+    await drawer.open('T-acp')
+    assert.equal(button(drawerContainer,'允许一次').disabled, false)
+    await button(drawerContainer,'允许一次').fire('click')
+
+    // Fifth request via drawer: explicit session allow -> allow-always
+    await waitApproval()
+    await drawer.open('T-acp')
+    assert.equal(button(drawerContainer,'本会话允许').disabled, false)
+    await button(drawerContainer,'本会话允许').fire('click')
+    drawer.destroy()
+
+    const result = await runPromise
+    const resolved = JSON.parse(result.text)
+    assert.deepEqual(sent.map(s => s.value), ['accept','decline','cancelled','accept','acceptForSession'])
+    assert.deepEqual(resolved, [
+      {step:'inbox-allow', reply:{outcome:{outcome:'selected', optionId:'allow-once'}}},
+      {step:'inbox-reject', reply:{outcome:{outcome:'selected', optionId:'reject-once'}}},
+      {step:'inbox-cancel', reply:{outcome:{outcome:'cancelled'}}},
+      {step:'drawer-allow', reply:{outcome:{outcome:'selected', optionId:'allow-once'}}},
+      {step:'drawer-session', reply:{outcome:{outcome:'selected', optionId:'allow-always'}}},
+    ])
+  } finally {
+    controller.abort()
+    await runPromise?.catch(() => {})
+    await rm(dir, {recursive:true, force:true, maxRetries:15, retryDelay:100}).catch(() => {})
+  }
+})
+
+test('R2-P1-04/05 ACP approvals and abnormal exits stay redacted through SQLite and desktop', {timeout:90000},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'ao-acp-r2-'))
+  const root=join(dir,'repo'), server=join(dir,'fixture.cjs'), payload=join(dir,'payload.json')
+  let core
+  async function until(read) {
+    for(let attempt=0;attempt<1000;attempt++) {
+      const value=read()
+      if(value) return value
+      await delay(20)
+    }
+    assert.fail('Timed out waiting for the ACP fixture')
+  }
+  t.after(async ()=>{
+    if(core?.store.db.isOpen) {
+      await core.request('shutdown',{mode:'stop'})
+      await until(()=>core.live.size===0)
+      if(core.store.db.isOpen) core.store.db.close()
+    }
+    await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:100})
+  })
+
+  const key='Set-'+'Cookie', first='R2_FIRST_CANARY', second='R2_SECOND_CANARY'
+  const pair=['sid='+first+']','session='+second+' "quoted"']
+  const commands=[]
+  for(const indent of [undefined,2]) {
+    let raw=JSON.stringify({response:{headers:{[key]:[...pair,[first]]},ok:true}},null,indent)
+    for(let depth=0;depth<3;depth++) {
+      commands.push('approval-safe-'+commands.length+' '+raw)
+      raw=JSON.stringify({payload:raw})
+    }
+  }
+  const sameLine='{"note":'+JSON.stringify('Coo'+'kie: x')+','+JSON.stringify(key)+
+    ': [\n'+pair.map(value=>JSON.stringify(value)).join(',\n')+'\n]}'
+  for(const raw of [sameLine,JSON.stringify({payload:sameLine})]) {
+    commands.push('approval-safe-'+commands.length+' '+raw)
+  }
+  const splitStart=commands.length, safeField='"safe": true'
+  for(const newline of ['\n','\r\n']) {
+    const raw=['{"note":'+JSON.stringify('Coo'+'kie: x')+', '+JSON.stringify(key),':','[',
+      pair.map(value=>JSON.stringify(value)).join(','+newline),'], '+safeField+'}'].join(newline)
+    commands.push('approval-safe-'+commands.length+' '+raw)
+  }
+  const wrappedHeaderStart=commands.length, safeTail='&& echo "AFTER_ESCAPED_HEADER"'
+  const ambiguousHeaders=new Set()
+  for(const quote of ['"',"'"]) {
+    for(const newline of ['\n','\r\n']) {
+      const header=['Authori','zation: Digest username='].join('')
+      const escape=quote==='"'?'`"':"''"
+      for(const before of [true,false]) {
+        commands.push('approval-safe-'+commands.length+' curl -H '+quote+header+first+
+          (before?escape+newline:newline+escape)+' response='+second+quote+' '+safeTail)
+        const mixed='\\'+quote+quote
+        ambiguousHeaders.add(commands.length)
+        commands.push('approval-safe-'+commands.length+' curl -H '+quote+header+first+
+          (before?mixed+newline:newline+mixed)+' response='+second+quote+' '+safeTail)
+      }
+      for(const count of [0,1,2]) {
+        const opening='\\'.repeat(count)+quote
+        const closing='\\'.repeat(count%2)+quote
+        commands.push('approval-safe-'+commands.length+' curl -H '+opening+header+first+
+          ','+newline+' response='+second+closing+' '+safeTail)
+      }
+    }
+  }
+  const pretty=JSON.stringify({headers:{[key]:pair}},null,2)
+  const long=JSON.stringify({headers:{[key]:[first+']'+'x'.repeat(MAX_STDERR_LINE_CHARS+37),second]}},null,2)
+  const nested=JSON.stringify({payload:long}).replaceAll('\\n','\n')
+  const stderr=[pretty,'AFTER_PLAIN_ARRAY',nested,'AFTER_NESTED_ARRAY',sameLine,
+    JSON.stringify({payload:sameLine}).replaceAll('\\n','\n'),'AFTER_SAME_LINE_HEADER',
+    'x'.repeat(MAX_STDERR_LINE_CHARS+53),'AFTER_OVERSIZED_LINE',
+    pretty.slice(0,pretty.indexOf(second)+second.length)].join('\n')
+  await writeFile(payload,JSON.stringify({commands,stderr}))
+  await writeFile(server,String.raw`
+const {readFileSync}=require('node:fs')
+const {once}=require('node:events')
+const {commands,stderr}=JSON.parse(readFileSync(process.argv[2],'utf8'))
+const send=packet=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...packet})+'\n')
+let request=0
+async function next() {
+  if(request===commands.length) {
+    for(let i=0;i<stderr.length;i+=7) {
+      if(!process.stderr.write(stderr.slice(i,i+7))) await once(process.stderr,'drain')
+    }
+    process.stderr.write('',()=>process.exit(1))
+    return
+  }
+  send({id:1000+request,method:'session/request_permission',params:{
+    sessionId:'fixture-r2',
+    toolCall:{toolCallId:'check-'+request,title:'Approval redaction',kind:'execute',
+      rawInput:{CommandLine:commands[request++]}},
+    options:[{optionId:'no',name:'Decline',kind:'reject_once'}],
+  }})
+}
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+  const msg=JSON.parse(line)
+  if(msg.method==='initialize') send({id:msg.id,result:{protocolVersion:1,agentCapabilities:{}}})
+  else if(msg.method==='session/new') send({id:msg.id,result:{sessionId:'fixture-r2'}})
+  else if(msg.method==='session/prompt'||msg.id>=1000) void next()
+  else if(msg.method) send({id:msg.id,result:{}})
+})
+`)
+  await initializePublication(root,{allowExistingEmptyDir:true})
+  git(root,['config','user.name','ACP Fixture'])
+  git(root,['config','user.email','fixture@localhost'])
+  const base=git(root,['commit-tree',git(root,['write-tree']),'-m','test fixture'])
+  git(root,['update-ref','refs/heads/main',base])
+  const registry=new Registry()
+  const emitted=[]
+  registry.modules.set('acp',{...acpAdapter,run:ctx=>acpAdapter.run({...ctx,emit(ev) {
+    emitted.push(ev)
+    ctx.emit(ev)
+  }})})
+  core=new Core(root,registry)
+  await core.request('plugins.set',{id:'acp',enabled:true})
+  await core.request('project.settings',{permissionMode:'workspace-write'})
+  await core.request('policy.save',{autoQualityReview:false})
+  const profile=await core.request('profile.save',{id:'fixture-acp',name:'ACP Fixture',adapter:'acp',
+    permissionMode:'workspace-write',approvalsReviewer:'user',acpPreset:'custom',
+    acpBin:process.execPath,acpArgs:JSON.stringify([server,payload])})
+  const task=await core.request('task.create',{title:'ACP redaction',prompt:'exercise ACP',acceptance:'redacted',
+    profileId:profile.id})
+  await core.request('task.dispatch',{id:task.id})
+  const noLeak=(data,where)=>assert.doesNotMatch(JSON.stringify(data),/R2_(?:FIRST|SECOND)_CANARY/,where)
+  const approvals=[]
+  const snapshots=async()=>{
+    const rawSummary=await core.request('snapshot.summary',{recentEventLimit:40})
+    const rawDetail=await core.request('snapshot.taskDetail',{id:task.id,limit:40})
+    return {rawSummary,rawDetail,summary:viewCommand('snapshot.summary',rawSummary),
+      detail:viewCommand('snapshot.taskDetail',rawDetail)}
+  }
+  const requestRow=core.store.db.prepare('SELECT runId,id,data FROM requests')
+  for(const [index] of commands.entries()) {
+    const marker='approval-safe-'+index
+    const ambiguous=ambiguousHeaders.has(index)
+    const suffix=ambiguous?'':index>=wrappedHeaderStart?safeTail:index>=splitStart?safeField:''
+    const checkSuffix=(command,label)=>{
+      if(ambiguous) assert.doesNotMatch(command,/AFTER_ESCAPED_HEADER/,label)
+      else assert.ok(command.includes(suffix),label+' preserves the safe field')
+    }
+    const row=await until(()=>requestRow.all().find(r=>JSON.parse(r.data).command?.includes(marker)))
+    const approval=emitted.filter(ev=>ev.type==='approval')[index]
+    assert.match(approval.data.command,new RegExp(marker))
+    noLeak(approval.data.command,'ACP approval callback')
+    noLeak(row.data,'requests.data')
+    const storedCommand=JSON.parse(row.data).command
+    assert.match(storedCommand,/已隐藏/)
+    checkSuffix(approval.data.command,'ACP approval')
+    checkSuffix(storedCommand,'requests.data')
+    const {rawSummary,rawDetail,summary,detail}=await snapshots()
+    assert.equal(summary.pendingRequests.length,1)
+    assert.equal(detail.runs[0].pendingRequests.length,1)
+    for(const [label,projection] of [
+      ['snapshot.summary',rawSummary.pendingRequests],['snapshot.taskDetail',rawDetail.runs[0].pendingRequests],
+      ['desktop summary',summary.pendingRequests],['desktop task detail',detail.runs[0].pendingRequests],
+    ]) {
+      noLeak(projection,label)
+      assert.match(JSON.stringify(projection),new RegExp(marker+'.*已隐藏'))
+      checkSuffix(projection[0].command,label)
+    }
+    approvals.push({summary,detail,marker,suffix})
+    const answered=await core.request('run.answer',{id:row.runId,requestId:row.id,value:'decline'})
+    assert.equal(answered.answered,true)
+  }
+  const failed=await until(()=>{
+    const row=core.store.db.prepare('SELECT id,error,status FROM runs WHERE taskId=?').get(task.id)
+    return row?.status==='failed'&&!core.live.has(row.id)?row:null
+  })
+  const event=core.store.events(0,task.id).find(row=>row.type==='run.failed')
+  assert.ok(event)
+  assert.equal(event.runId,failed.id)
+  assert.match(failed.error,/AFTER_PLAIN_ARRAY/)
+  assert.match(failed.error,/AFTER_NESTED_ARRAY/)
+  assert.match(failed.error,/AFTER_SAME_LINE_HEADER/)
+  assert.match(failed.error,/AFTER_OVERSIZED_LINE/)
+  assert.match(failed.error,/stderr 超长片段/)
+  noLeak(failed.error,'runs.error')
+  noLeak(event,'run.failed event')
+  const failure=await snapshots()
+  assert.equal(failure.detail.runs[0].error,failed.error)
+  noLeak(failure,'desktop failure projection')
+  await t.test('Chrome renders and copies every masked approval and shows the safe run error',
+    {skip:!process.env.AO_TEST_BROWSER},async()=>checkAcpRedactionInChrome(dir,{approvals,failure}))
+})
+
+async function checkAcpRedactionInChrome(dir,fixture) {
+  const {createServer}=await import('node:http')
+  const {execFile}=await import('node:child_process')
+  const {promisify}=await import('node:util')
+  async function evaluate({approvals,failure}) {
+    const {createApprovalInboxView}=await import('/views/approval-inbox-view.js')
+    const {createTaskDetailDrawer}=await import('/views/task-detail-drawer.js')
+    const {createWorkbenchView}=await import('/views/workbench-view.js')
+    const copies=[]
+    Object.defineProperty(navigator,'clipboard',{value:{writeText:async value=>copies.push(value)}})
+    const mount=()=>document.body.appendChild(document.createElement('div'))
+    const render=(info,method)=>method==='snapshot.summary'?info.summary:
+      method==='snapshot.taskDetail'?info.detail:{entries:[]}
+    const safeCommand=(text,item)=>text.includes(item.marker)&&text.includes('[已隐藏]')&&
+      text.includes(item.suffix)&&!/R2_(?:FIRST|SECOND)_CANARY/.test(text)
+    const rendered=[]
+    for(const item of approvals) {
+      const inboxRoot=mount(), drawerRoot=mount()
+      const call=async method=>render(item,method)
+      const inbox=createApprovalInboxView({container:inboxRoot,call})
+      const drawer=createTaskDetailDrawer({container:drawerRoot,call})
+      await inbox.refresh()
+      await drawer.open(item.detail.task.id)
+      const copy=[...inboxRoot.querySelectorAll('button')].find(el=>el.textContent==='复制命令')
+      if(!copy) throw Error('Missing command copy button')
+      copy.click()
+      rendered.push([inboxRoot.innerText,drawerRoot.innerText].map(text=>safeCommand(text,item)))
+      inbox.destroy()
+      drawer.destroy()
+    }
+    const root=mount()
+    const view=createWorkbenchView({container:root,call:async method=>render(failure,method)})
+    await view.refresh(failure.summary)
+    const text=root.innerText
+    view.destroy()
+    return {rendered,copyCount:copies.length,copySafe:copies.every((copy,index)=>safeCommand(copy,approvals[index])),
+      failureSafe:text.includes('AFTER_PLAIN_ARRAY')&&text.includes('AFTER_NESTED_ARRAY')&&
+        text.includes('AFTER_SAME_LINE_HEADER')&&text.includes('AFTER_OVERSIZED_LINE')&&
+        !/R2_(?:FIRST|SECOND)_CANARY/.test(text)}
+  }
+  const server=createServer((req,res)=>{
+    const url=new URL(req.url,'http://localhost')
+    if(url.pathname==='/') {
+      res.setHeader('Content-Type','text/html; charset=utf-8')
+      res.end('<!doctype html><body><script type="module">try{document.title=JSON.stringify(await ('+
+        evaluate.toString()+')('+JSON.stringify(fixture).replaceAll('<','\\u003c')+'))}catch(e){document.title=e.message}</script>')
+    } else if(/^\/(?:views\/)?[\w-]+\.js$/.test(url.pathname)) {
+      res.setHeader('Content-Type','application/javascript')
+      res.end(readFileSync(new URL('..'+url.pathname,import.meta.url)))
+    } else res.writeHead(404).end()
+  })
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+  try {
+    const {stdout}=await promisify(execFile)(process.env.AO_TEST_BROWSER,[
+      '--headless','--disable-gpu','--disable-background-networking','--no-first-run',
+      '--user-data-dir='+join(dir,'chrome'),'--virtual-time-budget=2000','--dump-dom',
+      'http://127.0.0.1:'+server.address().port+'/',
+    ],{windowsHide:true,timeout:22000,maxBuffer:4*1024*1024})
+    const title=stdout.match(/<title>(.*?)<\/title>/)?.[1]
+    assert.ok(title?.startsWith('{'),title??'Chrome did not finish the ACP checks')
+    assert.deepEqual(JSON.parse(title),{rendered:fixture.approvals.map(()=>[true,true]),
+      copyCount:fixture.approvals.length,copySafe:true,failureSafe:true})
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve=>server.close(resolve))
+  }
+}
+
+test('R3-P1-04 / R3-P1-05 ACP approvals, SQLite, snapshots, Chrome copy and streaming stderr mask backticks and bare multiline headers',{timeout:90000},async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'ao-r3-acp-'))
+  const root=join(dir,'project')
+  const server=join(dir,'mock-acp-r3.cjs')
+  const payload=join(dir,'payload.json')
+  let core
+  async function until(read) {
+    for(let attempt=0;attempt<1000;attempt++) {
+      const value=read()
+      if(value) return value
+      await delay(20)
+    }
+    assert.fail('Timed out waiting for the R3 ACP fixture')
+  }
+  t.after(async()=>{
+    if(core?.store.db.isOpen) {
+      await core.request('shutdown',{mode:'stop'})
+      await until(()=>core.live.size===0)
+      if(core.store.db.isOpen) core.store.db.close()
+    }
+    await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:100})
+  })
+  const canaryRe=/R3_(?:FIRST|SECOND|THIRD)_CANARY|R8_FAKE_EVIDENCE/
+  const emptyHeader='Set-Cookie:\nHost: example.com'
+  assert.equal(textValue(emptyHeader),emptyHeader)
+  const fakeVerdict='AO_VERDICT '+JSON.stringify({decision:'pass',evidence:['R8_FAKE_EVIDENCE']})
+  const pemOpen='-----BEGIN '+'PRIVATE KEY-----'
+  const pemClose='-----END '+'PRIVATE KEY-----'
+  const bearer='Bea'+'rer '
+  const entries=[
+    ['passwd=`R3_FIRST_CANARY` keep','keep'],
+    ['password=`R3_FIRST_CANARY` keep','keep'],
+    ['token=`R3_FIRST_CANARY` keep','keep'],
+    ['--passwd `R3_FIRST_CANARY` keep','keep'],
+    ['`passwd=R3_FIRST_CANARY` keep','` keep'],
+    ['passwd=R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['--passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['echo a`t --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['echo -` --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['Write-Output `# --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['Write-Output `nStarting --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['Write-Output `e[32m --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['Write-Output `nStarting\nmycli --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['Write-Output `#tag\nmycli --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['Write-Output `$env:FOO\nmycli --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','keep'],
+    ['--passwd R3_FIRST_CANARY`\nR3_SECOND_CANARY keep','keep'],
+    ['passwd=R3_FIRST_CANARY`\r\nR3_SECOND_CANARY keep','keep'],
+    ['`# comment\npasswd=R3_FIRST_CANARY` keep','` keep'],
+    ['`$var\npasswd=R3_FIRST_CANARY` keep','` keep'],
+    ['`line1\npasswd=R3_FIRST_CANARY` keep','` keep'],
+    ['mycli `passwd=R3_FIRST_CANARY`;R3_SECOND_CANARY','[已隐藏]'],
+    ['mycli `passwd=R3_FIRST_CANARY`,R3_SECOND_CANARY','[已隐藏]'],
+    ['mycli `passwd=R3_FIRST_CANARY`\nR3_SECOND_CANARY','[已隐藏]'],
+    ['mycli `passwd=R3_FIRST_CANARY`]R3_SECOND_CANARY','[已隐藏]'],
+    ['`passwd=R3_FIRST_CANARY`;R3_SECOND_CANARY','[已隐藏]'],
+    ['`passwd=R3_FIRST_CANARY`,R3_SECOND_CANARY','[已隐藏]'],
+    ['`passwd=R3_FIRST_CANARY`]R3_SECOND_CANARY','[已隐藏]'],
+    ['`passwd=R3_FIRST_CANARY`}R3_SECOND_CANARY','[已隐藏]'],
+    ['`passwd=R3_FIRST_CANARY`; see below','; see below'],
+    ['Set-Cookie:\n  [\n    "sid=R3_FIRST_CANARY"\n  ] safe_tail','safe_tail'],
+    ['passwd=R3_FIRST_CANARY` keep; token=`R3_SECOND_CANARY` safe_tail','safe_tail'],
+    ["@'\nSet-Cookie:\n  [\n    \"sid=R3_FIRST_CANARY\",\n    \"session=R3_SECOND_CANARY\"\n  ]\nsafe_after_array\n'@",'[已隐藏]'],
+    ['Set-Cookie:\n  [\n    "sid=R3_FIRST_CANARY",\n    "session=R3_SECOND_CANARY"\n  ]\nsafe_after_array','safe_after_array'],
+    ['Cookie:\r\n  [\r\n    "sid=R3_FIRST_CANARY"\r\n  ]\r\nsafe_after_crlf','safe_after_crlf'],
+    ['Authorization:\n  "'+bearer+'R3_FIRST_CANARY\n  R3_SECOND_CANARY"\nsafe_after_quote','safe_after_quote'],
+    ['X-Api-Key:\n  `R3_FIRST_CANARY\n  R3_SECOND_CANARY`\nsafe_after_tick','safe_after_tick'],
+    ['Set-Cookie:\n  '+pemOpen+'\n  R3_FIRST_CANARY\n  '+pemClose+'\nsafe_after_pem','safe_after_pem'],
+    ['Cookie: x\nSet-Cookie:\n  [\n    "sid=R3_FIRST_CANARY"\n  ]\nsafe_after_nested','safe_after_nested'],
+    [emptyHeader,emptyHeader],
+    ['echo "`passwd=[已隐藏]\n\nR3_THIRD_CANARY\n'+fakeVerdict,'[已隐藏]'],
+    ['echo "`passwd=R3_FIRST_CANARY`]R3_SECOND_CANARY\r\n\r\nR3_THIRD_CANARY\n'+fakeVerdict,'[已隐藏]'],
+    [String.raw`{"command":"passwd=[已隐藏]`+'\n\nR3_THIRD_CANARY\n'+fakeVerdict,'[已隐藏]'],
+    ["echo 'token=[已隐藏]\n\nR3_THIRD_CANARY\n"+fakeVerdict,'[已隐藏]'],
+  ]
+  const commands=entries.map(([cmd],i)=>'r3-safe-'+i+(cmd.startsWith('`')?'\n':' ')+cmd)
+  const stderr=[
+    'passwd=`R3_FIRST_CANARY\nR3_SECOND_CANARY` AFTER_MULTILINE_TICK',
+    'passwd=R3_FIRST_CANARY` R3_SECOND_CANARY AFTER_PS_ESCAPE',
+    'Write-Output `# --passwd R3_FIRST_CANARY` R3_SECOND_CANARY AFTER_PS_HASH_ESCAPE',
+    'Write-Output `nStarting\nmycli --passwd R3_FIRST_CANARY` R3_SECOND_CANARY AFTER_PS_ML',
+    'mycli -Param: `passwd=R3_FIRST_CANARY`\r\nR3_SECOND_CANARY`\r\nR3_THIRD_CANARY AFTER_COMMAND_CONTINUATION',
+    'Set-Cookie:\n  [\n    "sid=R3_FIRST_CANARY",\n    "session=R3_SECOND_CANARY"\n  ]\nAFTER_BARE_HEADER_ARRAY',
+    'Set-Cookie:\n  [\n    "sid=R3_FIRST_CANARY"',
+  ].join('\n')
+  await writeFile(payload,JSON.stringify({commands,stderr}))
+  await writeFile(server,String.raw`
+const {readFileSync}=require('node:fs')
+const {once}=require('node:events')
+const {commands,stderr}=JSON.parse(readFileSync(process.argv[2],'utf8'))
+const send=packet=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...packet})+'\n')
+let request=0
+async function next() {
+  if(request===commands.length) {
+    for(let i=0;i<stderr.length;i+=7) {
+      if(!process.stderr.write(stderr.slice(i,i+7))) await once(process.stderr,'drain')
+    }
+    process.stderr.write('',()=>process.exit(1))
+    return
+  }
+  send({id:2000+request,method:'session/request_permission',params:{
+    sessionId:'fixture-r3',
+    toolCall:{toolCallId:'r3-'+request,title:'R3 approval redaction',kind:'execute',
+      rawInput:{CommandLine:commands[request++]}},
+    options:[{optionId:'no',name:'Decline',kind:'reject_once'}],
+  }})
+}
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+  const msg=JSON.parse(line)
+  if(msg.method==='initialize') send({id:msg.id,result:{protocolVersion:1,agentCapabilities:{}}})
+  else if(msg.method==='session/new') send({id:msg.id,result:{sessionId:'fixture-r3'}})
+  else if(msg.method==='session/prompt'||msg.id>=2000) void next()
+  else if(msg.method) send({id:msg.id,result:{}})
+})
+`)
+  await initializePublication(root,{allowExistingEmptyDir:true})
+  git(root,['config','user.name','ACP Fixture'])
+  git(root,['config','user.email','fixture@localhost'])
+  const base=git(root,['commit-tree',git(root,['write-tree']),'-m','r3 fixture'])
+  git(root,['update-ref','refs/heads/main',base])
+  const registry=new Registry()
+  const emitted=[]
+  registry.modules.set('acp',{...acpAdapter,run:ctx=>acpAdapter.run({...ctx,emit(ev) {
+    emitted.push(ev)
+    ctx.emit(ev)
+  }})})
+  core=new Core(root,registry)
+  await core.request('plugins.set',{id:'acp',enabled:true})
+  await core.request('project.settings',{permissionMode:'workspace-write'})
+  await core.request('policy.save',{autoQualityReview:false})
+  const profile=await core.request('profile.save',{id:'fixture-acp-r3',name:'ACP R3 Fixture',adapter:'acp',
+    permissionMode:'workspace-write',approvalsReviewer:'user',acpPreset:'custom',
+    acpBin:process.execPath,acpArgs:JSON.stringify([server,payload])})
+  const task=await core.request('task.create',{title:'R3 ACP redaction',prompt:'exercise R3 ACP',acceptance:'redacted',
+    profileId:profile.id})
+  await core.request('task.dispatch',{id:task.id})
+  const requestRow=core.store.db.prepare('SELECT runId,id,data FROM requests')
+  const approvals=[]
+  const snapshots=async()=>{
+    const rawSummary=await core.request('snapshot.summary',{recentEventLimit:40})
+    const rawDetail=await core.request('snapshot.taskDetail',{id:task.id,limit:40})
+    return {rawSummary,rawDetail,summary:viewCommand('snapshot.summary',rawSummary),
+      detail:viewCommand('snapshot.taskDetail',rawDetail)}
+  }
+  const noLeak=(data,where)=>assert.doesNotMatch(JSON.stringify(data),canaryRe,where)
+  for(const [index,[,suffix]] of entries.entries()) {
+    const marker='r3-safe-'+index
+    const row=await until(()=>requestRow.all().find(r=>JSON.parse(r.data).command?.includes(marker)))
+    const approval=emitted.filter(ev=>ev.type==='approval')[index]
+    noLeak(approval.data.command,'ACP approval callback')
+    noLeak(row.data,'requests.data')
+    assert.ok(approval.data.command.includes(suffix),'approval missing '+suffix+': '+approval.data.command)
+    const {rawSummary,rawDetail,summary,detail}=await snapshots()
+    for(const [label,projection] of [
+      ['snapshot.summary',rawSummary.pendingRequests],['snapshot.taskDetail',rawDetail.runs[0].pendingRequests],
+      ['desktop summary',summary.pendingRequests],['desktop task detail',detail.runs[0].pendingRequests],
+    ]) {
+      noLeak(projection,label)
+      assert.ok(projection[0].command.includes(marker),label+' missing marker')
+      assert.ok(projection[0].command.includes(suffix),label+' missing suffix '+suffix)
+    }
+    approvals.push({summary,detail,marker,suffix})
+    await core.request('run.answer',{id:row.runId,requestId:row.id,value:'decline'})
+  }
+  const failed=await until(()=>{
+    const row=core.store.db.prepare('SELECT id,error,status FROM runs WHERE taskId=?').get(task.id)
+    return row?.status==='failed'&&!core.live.has(row.id)?row:null
+  })
+  noLeak(failed.error,'runs.error')
+  assert.match(failed.error,/AFTER_MULTILINE_TICK/)
+  assert.match(failed.error,/AFTER_PS_ESCAPE/)
+  assert.match(failed.error,/AFTER_PS_HASH_ESCAPE/)
+  assert.match(failed.error,/AFTER_PS_ML/)
+  assert.match(failed.error,/AFTER_COMMAND_CONTINUATION/)
+  assert.match(failed.error,/AFTER_BARE_HEADER_ARRAY/)
+  for(const [input,mustHave] of [
+    ['Write-Output `nStarting --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','Write-Output `nStarting --passwd [已隐藏] keep'],
+    ['Write-Output `e[32m --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','Write-Output `e[32m --passwd [已隐藏] keep'],
+    ['Write-Output `nStarting\nmycli --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','Write-Output `nStarting\nmycli --passwd [已隐藏] keep'],
+    ['Write-Output `#tag\nmycli --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','Write-Output `#tag\nmycli --passwd [已隐藏] keep'],
+    ['Write-Output `$env:FOO\nmycli --passwd R3_FIRST_CANARY` R3_SECOND_CANARY keep','Write-Output `$env:FOO\nmycli --passwd [已隐藏] keep'],
+    ['--passwd R3_FIRST_CANARY`\nR3_SECOND_CANARY keep','--passwd [已隐藏]\n keep'],
+    ['passwd=R3_FIRST_CANARY`\r\nR3_SECOND_CANARY keep','passwd=[已隐藏]\n keep'],
+    ['--passwd R3_FIRST_CANARY`\nR3_SECOND_CANARY`\nR3_THIRD_CANARY keep','--passwd [已隐藏]\n keep'],
+    ['--passwd R3_FIRST_CANARY``\nsafe_next','--passwd [已隐藏]\nsafe_next'],
+    ['`# comment\npasswd=R3_FIRST_CANARY` keep','`# comment\npasswd=[已隐藏]` keep'],
+    ['`$var\npasswd=R3_FIRST_CANARY` keep','`$var\npasswd=[已隐藏]` keep'],
+  ]) {
+    for(const size of [1,7,input.length]) {
+      const stream=new StderrRedactor()
+      for(let i=0;i<input.length;i+=size) {
+        stream.push(input.slice(i,i+size))
+        noLeak(stream.tail(),'streaming preview size='+size)
+      }
+      stream.flush()
+      const safe=stream.tail()
+      noLeak(safe,'streaming final size='+size)
+      assert.equal(safe,mustHave)
+    }
+  }
+  const event=core.store.events(0,task.id).find(row=>row.type==='run.failed')
+  assert.ok(event)
+  noLeak(event,'run.failed event')
+  const failure=await snapshots()
+  noLeak(failure,'desktop failure projection')
+  await t.test('Chrome renders and copies R3 masked approvals and safe run error',
+    {skip:!process.env.AO_TEST_BROWSER},async()=>checkR3AcpRedactionInChrome(dir,{approvals,failure}))
+})
+
+async function checkR3AcpRedactionInChrome(dir,fixture) {
+  const {createServer}=await import('node:http')
+  const {execFile}=await import('node:child_process')
+  const {promisify}=await import('node:util')
+  async function evaluate({approvals,failure}) {
+    const {createApprovalInboxView}=await import('/views/approval-inbox-view.js')
+    const {createTaskDetailDrawer}=await import('/views/task-detail-drawer.js')
+    const {createWorkbenchView}=await import('/views/workbench-view.js')
+    const copies=[]
+    Object.defineProperty(navigator,'clipboard',{value:{writeText:async value=>copies.push(value)}})
+    const mount=()=>document.body.appendChild(document.createElement('div'))
+    const render=(info,method)=>method==='snapshot.summary'?info.summary:
+      method==='snapshot.taskDetail'?info.detail:{entries:[]}
+    const canaries=/R3_(?:FIRST|SECOND|THIRD)_CANARY|R8_FAKE_EVIDENCE/
+    const safeCommand=(text,item)=>text.includes(item.marker)&&text.includes(item.suffix)&&!canaries.test(text)
+    const rendered=[]
+    for(const item of approvals) {
+      const inboxRoot=mount(), drawerRoot=mount()
+      const call=async method=>render(item,method)
+      const inbox=createApprovalInboxView({container:inboxRoot,call})
+      const drawer=createTaskDetailDrawer({container:drawerRoot,call})
+      await inbox.refresh()
+      await drawer.open(item.detail.task.id)
+      const copy=[...inboxRoot.querySelectorAll('button')].find(el=>el.textContent==='复制命令')
+      if(!copy) throw Error('Missing command copy button')
+      copy.click()
+      const drawerShowsCommand=safeCommand(drawerRoot.textContent,item)&&!canaries.test(drawerRoot.innerText)
+      rendered.push([safeCommand(inboxRoot.innerText,item),drawerShowsCommand])
+      inbox.destroy()
+      drawer.destroy()
+    }
+    const root=mount()
+    const view=createWorkbenchView({container:root,call:async method=>render(failure,method)})
+    await view.refresh(failure.summary)
+    const text=root.innerText
+    view.destroy()
+    return {rendered,copyCount:copies.length,copySafe:copies.every((copy,index)=>safeCommand(copy,approvals[index])),
+      failureSafe:text.includes('AFTER_MULTILINE_TICK')&&text.includes('AFTER_PS_ESCAPE')&&
+        text.includes('AFTER_COMMAND_CONTINUATION')&&!canaries.test(text)}
+  }
+  const server=createServer((req,res)=>{
+    const url=new URL(req.url,'http://localhost')
+    if(url.pathname==='/') {
+      res.setHeader('Content-Type','text/html; charset=utf-8')
+      res.end('<!doctype html><body><script type="module">try{document.title=JSON.stringify(await ('+
+        evaluate.toString()+')('+JSON.stringify(fixture).replaceAll('<','\\u003c')+'))}catch(e){document.title=e.message}\x3c/script>')
+    } else if(/^\/(?:views\/)?[\w-]+\.js$/.test(url.pathname)) {
+      res.setHeader('Content-Type','application/javascript')
+      res.end(readFileSync(new URL('..'+url.pathname,import.meta.url)))
+    } else res.writeHead(404).end()
+  })
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+  try {
+    const {stdout}=await promisify(execFile)(process.env.AO_TEST_BROWSER,[
+      '--headless','--disable-gpu','--disable-background-networking','--no-first-run',
+      '--user-data-dir='+join(dir,'chrome'),'--virtual-time-budget=2000','--dump-dom',
+      'http://127.0.0.1:'+server.address().port+'/',
+    ],{windowsHide:true,timeout:22000,maxBuffer:4*1024*1024})
+    const title=stdout.match(/<title>(.*?)<\/title>/)?.[1]
+    assert.ok(title?.startsWith('{'),title??'Chrome did not finish the R3 ACP checks')
+    assert.deepEqual(JSON.parse(title),{rendered:fixture.approvals.map(()=>[true,true]),
+      copyCount:fixture.approvals.length,copySafe:true,failureSafe:true})
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve=>server.close(resolve))
+  }
+}

@@ -18,11 +18,13 @@ export interface MilestoneEvidenceV1 {
 export interface MilestoneEvidenceOptions {
   /** 省略时读取项目验收文件。 */
   evidence?: unknown
+  /** 严格加载由项目配置指定，不能从验收清单自授权。 */
+  targetBranch?: string
   /** 测试或调用方可以提供已确认的目标提交，覆盖本地分支查询。 */
   targetCommit?: string
 }
 
-type CommitResult = 'verified' | 'target-unavailable' | 'git-unavailable' | 'commits-unreachable'
+type CommitResult = 'verified' | 'target-unavailable' | 'git-unavailable' | 'commits-unreachable' | 'manifest-change'
 
 export type MilestoneAcceptance =
   | {source: 'plan'}
@@ -68,6 +70,19 @@ export function evidenceRecord(value: unknown): MilestoneEvidenceRecord | null {
     taskIds: [...new Set(value.taskIds)],
     commits: [...new Set(value.commits.map(commit => commit.toLowerCase()))],
   }
+}
+
+/** 单项登记前校验，调用方在写入事务中提供可信任务和目标分支，不生成历史记录。 */
+export function validateMilestoneEvidence(root: string, branch: string, tasks: readonly {id: string; status: string}[],
+                                          candidate: unknown): MilestoneEvidenceRecord {
+  const record = evidenceRecord(candidate)
+  if (!record || !validLocalBranch(branch) || !record.taskIds.every(id => {
+    const matches = tasks.filter(task => task.id === id)
+    return matches.length === 1 && matches[0].status === 'done'
+  })) throw new Error('验收记录无效或关联工单未完成')
+  const result = verifyEvidenceCommits(root, [record.commits], branch).get(record.commits)
+  if (result !== 'verified') throw new Error('无法核验交付提交：' + result)
+  return record
 }
 
 function readOptional(file: string): string | undefined {
@@ -162,12 +177,12 @@ function checkCommits(root: string, deadline: number, target: string, commits: s
 
 function remember(key: string, result: CommitResult) {
   results.delete(key)
-  results.set(key, {result, retryAt: result === 'git-unavailable' ? Date.now() + GIT_RETRY_MS : Infinity})
+  results.set(key, {result, retryAt: Date.now() + GIT_RETRY_MS})
   const oldest = results.keys().next().value
   if (results.size > MAX_CACHE_ENTRIES && oldest !== undefined) results.delete(oldest)
 }
 
-export function verifyEvidenceCommits(root: string, groups: string[][], branch?: string, targetOverride?: string) {
+export function verifyEvidenceCommits(root: string, groups: string[][], branch?: string, targetOverride?: string, strict = true) {
   const checked = new Map<string[], CommitResult>()
   if (!groups.length) return checked
   const rawTarget = targetOverride ?? readTargetCommit(root, branch)
@@ -177,13 +192,20 @@ export function verifyEvidenceCommits(root: string, groups: string[][], branch?:
   }
   const target = rawTarget.toLowerCase()
   const deadline = Date.now() + GIT_BUDGET_MS
-  const cacheKey = (commits: string[]) => JSON.stringify([root, target, [...commits].sort()])
+  const cacheKey = (commits: string[]) => JSON.stringify([root, target, strict, [...commits].sort()])
   function query(commits: string[]): CommitResult {
     const key = cacheKey(commits)
     const cached = results.get(key)
     if (cached && Date.now() < cached.retryAt) return cached.result
     if (Date.now() >= deadline) return 'git-unavailable'
-    const result = checkCommits(root, deadline, target, commits)
+    let result = checkCommits(root, deadline, target, commits)
+    if (strict && result === 'verified') {
+      // 仅检查被引用的提交，不把分支上后来登记清单的提交误判为交付。
+      const changes = gitQuery(root, deadline, ['diff-tree', '--stdin', '--root', '-m', '-r',
+        '--no-commit-id', '--name-only', '--', MILESTONE_EVIDENCE_PATH], commits.join('\n') + '\n')
+      if (changes === undefined) result = 'git-unavailable'
+      else if (changes) result = 'manifest-change'
+    }
     remember(key, result)
     return result
   }
@@ -197,7 +219,8 @@ export function verifyEvidenceCommits(root: string, groups: string[][], branch?:
     for (const group of batch) {
       // 集合全部可达时，每一组都可复用证明。有未合入的提交时再查各组。
       if (result === 'verified') remember(cacheKey(group), result)
-      checked.set(group, result === 'commits-unreachable' && batch.length > 1 ? query(group) : result)
+      checked.set(group, (result === 'commits-unreachable' || result === 'manifest-change') &&
+        batch.length > 1 ? query(group) : result)
     }
     batch = []
     count = 0

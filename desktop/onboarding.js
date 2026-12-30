@@ -26,9 +26,26 @@
     if(text!==undefined) n.textContent=text
     return n
   }
-  let catalogue = {plugins:[],profiles:[]}, picker = null, current = null, recent = [], toolDir = null
-  let step = 1, probing = false, probeDone = false, busy = false, selecting = false, checked = 0, wizardOrigin = null
+  let catalogue = {plugins:[],profiles:[],authState:null}, picker = null, current = null, recent = [], toolDir = null
+  let step = 3, probing = false, probeDone = false, busy = false, selecting = false, wizardOrigin = null
   const visited = new Set()
+  let initStage = ''
+  let initializing = false
+  const folderBusy = () => busy || selecting || initializing
+  const folderReadControls = ['ob-pick-project','step3-browse-btn','pick-valid-git-btn','recheck-folder-btn']
+  const initAction = $('init-empty-dir-btn')
+  const initBox = el('div','ob-init-action')
+  const initStatus = el('p','ao-text-body')
+  initStatus.id = 'ob-init-status'
+  initStatus.setAttribute('role','status')
+  initStatus.setAttribute('aria-live','polite')
+  initStatus.tabIndex = -1
+  initAction?.setAttribute('aria-describedby',initStatus.id)
+  initBox.hidden = true
+  if (initAction) {
+    initBox.append(initStatus,initAction)
+    document.querySelector('#ob-panel-3 .ob-picker-box').after(initBox)
+  }
   function toast(text, {error=false, undo}={}) {
     const n = el('div','ao-toast')
     n.dataset.tone=error?'danger':'success'
@@ -181,21 +198,31 @@
   function goTo(n, focus=true) {
     step=n
     visited.add(n)
+    const drawerOpen = n !== 3
+    show('ob-advanced-drawer', drawerOpen)
     for(let i=1;i<=3;i++) {
       show('ob-panel-'+i,n===i)
       const tab=$('ob-tab-'+i)
       tab.setAttribute('aria-selected',String(n===i))
       tab.tabIndex=n===i?0:-1
     }
-    label('ob-step-counter','步骤 '+n+' / 3')
+    const toggleBtn = $('ob-toggle-advanced-btn')
+    if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(drawerOpen))
+    if ($('ob-toggle-advanced-label')) {
+      label('ob-toggle-advanced-label', drawerOpen ? '收起微调并返回选目录 ▴' : '展开微调角色与治理 ▾')
+    }
+    label('ob-step-counter', n===3 ? '选目录直达' : n===1 ? '微调 · 环境探测' : '微调 · 角色与治理')
     addStepState()
-    if(focus)$('ob-tab-'+n).focus()
+    if(focus) {
+      if (drawerOpen) $('ob-tab-'+n).focus()
+      else ($('step3-browse-btn').disabled ? $('ob-toggle-advanced-btn') : $('step3-browse-btn'))?.focus()
+    }
   }
   function setScreen(onboarding) {
     show('baton-project-topbar',!onboarding)
     show('workbench',!onboarding)
     show('onboarding-window',onboarding)
-    $('ob-skip-btn').disabled=!current
+    $('ob-skip-btn').disabled=!current||folderBusy()
     workbenchActive(!onboarding)
   }
   function workbenchActive(active) {
@@ -214,23 +241,102 @@
       if (!reloaded && wizard.hidden) workbenchActive(true)
     }
   }
+  function probeAuthItems() {
+    if (Array.isArray(catalogue.authState?.items) && catalogue.authState.items.length) {
+      return catalogue.authState.items
+    }
+    return (catalogue.plugins ?? []).filter(p => p.enabled !== false).map(p => ({
+      id: p.id,
+      title: p.title ?? p.id,
+      authState: p.authState ?? (p.available ? 'ready' : 'missing'),
+      ...(p.loginCommand ? { loginCommand: p.loginCommand } : {}),
+    }))
+  }
+  function renderProbeStrip() {
+    const strip = $('ob-probe-strip')
+    const host = $('ob-probe-items')
+    if (!strip || !host) return
+    host.replaceChildren()
+    if (probing) {
+      strip.dataset.compact = 'false'
+      const chip = el('span', 'ob-probe-chip')
+      chip.dataset.authState = 'probing'
+      const dot = el('span', 'ob-probe-dot')
+      dot.setAttribute('aria-hidden', 'true')
+      chip.append(dot, el('span', 'ob-probe-chip__name', '正在只读探测本机 CLI…'))
+      host.append(chip)
+      return
+    }
+    const items = probeAuthItems()
+    if (!probeDone) {
+      strip.dataset.compact = 'false'
+      host.append(el('span', 'ao-text-meta', '等待只读探测本机 CLI'))
+      return
+    }
+    const allReady = items.length > 0 && items.every(item => item.authState === 'ready')
+    strip.dataset.compact = String(allReady)
+    if (allReady) {
+      const summaryChip = el('span', 'ob-probe-chip ob-probe-chip--summary')
+      summaryChip.dataset.authState = 'ready'
+      summaryChip.title = items.map(item => (item.title || item.id) + ' 已就绪').join(' · ')
+      const dot = el('span', 'ob-probe-dot')
+      dot.setAttribute('aria-hidden', 'true')
+      summaryChip.append(dot, el('span', 'ob-probe-chip__name', '本机 CLI 全部就绪（' + items.length + '/' + items.length + '）'))
+      host.append(summaryChip)
+      return
+    }
+    if (!items.length) {
+      host.append(el('span', 'ao-text-meta', '未发现本机 CLI（仍可先选目录进入工作台）'))
+      return
+    }
+    for (const item of items) {
+      const state = item.authState === 'ready' || item.authState === 'installed_unauthenticated' ? item.authState : 'missing'
+      const chip = el('span', 'ob-probe-chip')
+      chip.dataset.authState = state
+      chip.dataset.cliId = item.id
+      const dot = el('span', 'ob-probe-dot')
+      dot.setAttribute('aria-hidden', 'true')
+      const stateText = state === 'ready' ? '已就绪' : state === 'installed_unauthenticated' ? '已装未登录' : '未安装'
+      chip.append(dot, el('span', 'ob-probe-chip__name', (item.title || item.id) + ' ' + stateText))
+      if (state === 'installed_unauthenticated' && item.loginCommand) {
+        const cmd = el('code', 'ob-probe-cmd', item.loginCommand)
+        const copyBtn = button('复制', 'ao-btn ao-btn--ghost ob-probe-copy', null, '复制登录命令 ' + item.loginCommand)
+        copyBtn.dataset.size = 'xs'
+        copyBtn.addEventListener('click', () => void copy(item.loginCommand))
+        chip.append(cmd, copyBtn)
+      }
+      host.append(chip)
+    }
+  }
   function renderProbe() {
+    renderProbeStrip()
     const host=$('harness-card-list');host.replaceChildren()
     const ready=catalogue.plugins.filter(p=>p.available).length, total=catalogue.plugins.length
     for(const p of catalogue.plugins) {
+      const authState = p.authState ?? (p.available ? 'ready' : 'missing')
       const card=el('article','ob-harness-card')
-      card.dataset.probeState=probing?'probing':p.available?'ready':'missing'
+      card.dataset.probeState=probing?'probing':authState
       const top=el('div','ob-harness-card__top'), mark=el('span','ob-harness-card__icon'), body=el('div','ob-harness-card__title-group')
       mark.append(icon(p.id==='codex'?'terminal':p.id==='dsh'?'sparkle':'cpu'))
       const row=el('div','ob-harness-card__name-row')
       const st=el('span','ao-status')
-      st.dataset.status=probing?'running':p.available?'done':'cancelled'
-      st.append(el('span','ao-status__dot'),probing?'探测中':p.available?'已就绪':p.enabled===false?'已关闭':'未就绪')
+      st.dataset.status=probing?'running':authState==='ready'?'done':authState==='installed_unauthenticated'?'approval':'cancelled'
+      st.append(el('span','ao-status__dot'),probing?'探测中':authState==='ready'?'已就绪':authState==='installed_unauthenticated'?'已装未登录':p.enabled===false?'已关闭':'未安装')
       row.append(el('strong','ao-text-card',p.title ?? p.id),tag(p.version ?? '版本未知'),st)
       const meta=el('div','ob-harness-card__meta')
       meta.append(el('span',null,p.message ?? '探测结果未知'))
       body.append(row,meta);top.append(mark,body);card.append(top)
-      if(p.available) {
+      if(authState==='installed_unauthenticated' && p.loginCommand) {
+        const next=el('div','ob-harness-card__next')
+        next.append(el('p','ao-text-meta','已检测到可执行 CLI，但尚未检测到本地登录态；请在终端手动登录（不会自动登录或读取明文凭据）：'))
+        const cmdBox=el('div','ob-cmd-box')
+        const copyBtn=button('复制命令','ao-btn ao-btn--ghost','copy','复制登录命令 '+p.loginCommand)
+        copyBtn.dataset.size='xs'
+        copyBtn.addEventListener('click',()=>void copy(p.loginCommand))
+        cmdBox.append(el('code',null,p.loginCommand),copyBtn)
+        next.append(cmdBox)
+        card.append(next)
+      } else if(p.available) {
         const caps=el('div','ob-harness-card__caps')
         caps.append(...(p.capabilities ?? []).slice(0,12).map(c=>tag(c)))
         card.append(caps)
@@ -249,7 +355,7 @@
     label('ob-status-probe','环境探测：'+count)
     label('rail-meta-1',count)
     label('step1-foot-hint',ready>0?'已发现可用的本机 Harness，不会自动启动任务。':
-      '尚未检测到可用 Harness（仍可先预览后续步骤）')
+      '尚未检测到可用 Harness（仍可先选目录进入工作台）')
     $('ob-top-harness-status').dataset.status=probing?'running':ready>0?'done':probeDone?'blocked':'queued'
     show('probe-empty-banner',probeDone&&!probing&&ready===0)
     addStepState()
@@ -382,24 +488,41 @@
     $('facts-role-review').replaceChildren(tag('只读审查'),
       p.review&&p.worker?tag(p.review.adapter===p.worker.adapter?'与开发同源 · 建议异构':'异构交叉复核',p.review.adapter===p.worker.adapter?'amber':'accent'):
         tag('由项目默认策略决定'))
+    const safeValue = text => typeof text === 'string' && /^[a-z0-9][a-z0-9._:/-]{0,79}$/i.test(text) &&
+      !/[:][\\/]|\/\/|(?:^|[./])\.\.(?:[./]|$)/.test(text) ? text : ''
     for(const key of roleNames) {
       const card=roleSelect(key).closest('[data-role-card]')
       let summary=card.querySelector('.ob-profile-summary')
       if(!summary) {summary=el('div','ob-profile-summary ao-text-meta');card.append(summary)}
       const value=p[key]
-      summary.replaceChildren()
-      if(!value) {summary.append('模型、强度与权限：保留项目默认');continue}
-      const permission=value.permissionMode==='read-only'?'只读':value.permissionMode==='workspace-write'?'工作区可写':'保留项目权限'
-      const unknown=unverifiedModel(value.id)
-      const effortTemplate=templateFor(value.id) && !Object.hasOwn(drafts.get(value.id) ?? {},'effort')
-      summary.append(el('p',null,(unknown?'模板模型：':'模型：')+(value.model || '未指定')+
-        (effortTemplate?' · 模板强度：':' · 强度：')+(value.effort || '默认')+' · 权限：'+permission))
-      if(unknown || !value.model?.trim())summary.append(el('p','ob-model-warning',
-        (unknown?'项目实际型号尚未核实，可能':'')+'继承本机 CLI 默认模型，未锁定型号，建议显式指定模型与强度，避免意外消耗非预期额度。'))
-      const edit=button('调整此配置')
-      edit.dataset.size='sm'
-      edit.addEventListener('click',()=>editProfile(value))
-      summary.append(edit)
+      const unverified=Boolean(value && unverifiedModel(value.id))
+      const model=!unverified && safeValue(value?.model)
+      const template=unverified && safeValue(value?.model)
+      const inherited=value && !unverified && value.model === '' ? '已选继承本机 CLI 默认模型，具体型号未知'
+        : model ? '否 · 已显式指定模型' : '未知 · 未锁定时可继承本机 CLI 默认模型'
+      const permission=value?.permissionMode==='read-only'?'只读':value?.permissionMode==='workspace-write'?'工作区可写':'未知（以项目权限为准）'
+      const fields=el('dl','ob-model-fields')
+      for (const [title, text] of [
+        ['配置所选模型', model ? model+(safeValue(value.effort)?' · 强度 '+value.effort:'') : '未知'+(template?'（模板模型：'+template+'）':'')],
+        ['继承 CLI 默认', inherited],
+        ['实际报告的模型', '未知 · 引导不读取运行报告'],
+        ['权限', permission],
+      ]) {
+        const item=el('div','ob-model-fields__item')
+        item.append(el('dt',null,title),el('dd',null,text))
+        fields.append(item)
+      }
+      summary.replaceChildren(fields)
+      if (key === 'review' || permission === '只读') summary.append(el('p','ob-read-only-note',
+        '只读不代表零命令：可以运行查看文件、差异等只读检查，不允许修改项目。'))
+      if (value && !model) summary.append(el('p','ob-model-warning',
+        '项目实际型号尚未核实；可显式指定模型，或保留继承本机 CLI 默认模型。'))
+      if (value) {
+        const edit=button('调整此配置')
+        edit.dataset.size='sm'
+        edit.addEventListener('click',()=>editProfile(value))
+        summary.append(edit)
+      }
     }
     if(role) {
       for(const n of all('[data-focus-role]'))n.dataset.active=String(n.dataset.focusRole===role)
@@ -436,6 +559,19 @@
     !['unsafe-ao','corrupt-ref','non-git'].includes(picker.status) && !['non-git','corrupt-ref'].includes(picker.repoState)
   const switches = projects ? all('[data-governance]') : []
   let confirmSettings = false
+  const governancePanel = $('ob-project-state').closest('.ob-role-card')
+  const governanceSwitches = governancePanel.querySelector('.ob-governance')
+  const governanceSummary = el('div','ob-project-governance-summary')
+  governanceSummary.hidden = true
+  const governanceSummaryText = el('span','ao-text-meta')
+  const reviewGovernance = button('核对治理开关','ao-btn','layers')
+  reviewGovernance.dataset.size = 'sm'
+  reviewGovernance.addEventListener('click',() => {
+    goTo(2,false)
+    $('ob-pick-project').focus()
+  })
+  governanceSummary.append(governanceSummaryText,reviewGovernance)
+  initBox.after(governanceSummary)
   const readyToEnter = () => canEnter() && !confirmSettings
   function changedSwitches() {
     const patch={}
@@ -446,6 +582,18 @@
     }
     return patch
   }
+  function refreshGovernanceSummary() {
+    const config = picker?.governance
+    governanceSummary.hidden = !canEnter()
+    governanceSwitches.hidden = !config || !canEnter()
+    const names = {review:'审查',watchdog:'运行守护',autoQualityReview:'自动送审',git:'Git 集成',docs:'文档',routing:'智能路由'}
+    const enabled = switches.filter(box=>box.checked).map(box=>names[box.dataset.governance])
+    governanceSummaryText.textContent = config
+      ? (picker?.hasAo ? '本项目治理 · 已开启：' : '新项目默认治理 · 已开启：')+(enabled.join('、') || '无')
+      : '本项目治理 · 未读取，不会覆盖已有设置'
+    reviewGovernance.hidden = !config
+  }
+
   function showGovernance() {
     const config = picker?.governance
     const note = !picker ? '选择项目后显示开关；确认进入工作台才保存。'
@@ -474,11 +622,13 @@
     confirmSettings=Boolean(target && (afterFailure || (related &&
       (confirmSettings || (before && !sameBaseline) || (previous.path!==target.path)))))
     picker=target
+    if (previous?.id!==target?.id || previous?.path!==target?.path) initStage=''
     showGovernance()
     if (sameBaseline && !afterFailure) for (const box of switches) {
       const key=box.dataset.governance
       if (!box.disabled && Object.hasOwn(changed,key)) box.checked=changed[key]
     }
+    refreshGovernanceSummary()
     show('onboarding-complete-banner',false)
     drawFolder()
     if (confirmSettings) {
@@ -486,11 +636,29 @@
       fail('项目或设置已变化，请核对当前开关，再点「确认设置并继续」。')
     }
   }
+  function canInitPickedFolder() {
+    return picker?.status==='non-git' && picker.canInitEmpty===true && typeof projects?.initEmpty==='function'
+  }
+  function syncFolderControls() {
+    const locked = folderBusy()
+    for (const id of folderReadControls) $(id).disabled=locked
+    for (const item of all('[data-recent-id]',$('step3-recent-list'))) item.disabled=locked
+    $('ob-skip-btn').disabled=!current||locked
+    $('enter-workbench-btn').disabled=locked||!readyToEnter()
+    initAction.disabled=locked||!canInitPickedFolder()
+  }
   function drawGitGuide() {
     const fresh = picker?.status==='non-git', unborn = picker?.repoState==='unborn-head'
-    const canInitEmpty = fresh && picker?.canInitEmpty===true && typeof projects?.initEmpty==='function'
+    const canInitEmpty = canInitPickedFolder()
     show('preflight-nongit-guide',fresh || unborn)
-    show('init-empty-dir-btn',canInitEmpty)
+    initBox.hidden = !canInitEmpty && !initStage
+    initStatus.textContent = ({
+      initializing:'正在初始化 Git 并建立初始提交… 请勿重复执行。',
+      ready:'Git 初始化完成，可信基线已就绪。请核对治理开关，再进入工作台。',
+      unconfirmed:'未能确认初始化结果。请先重新预检目录，不要直接重投。',
+    })[initStage] ?? '已选空目录。只有点击下方按钮才会创建 Git 仓库、建立初始提交。'
+    show('init-empty-dir-btn',canInitEmpty || initStage==='initializing')
+    initBox.dataset.stage = initStage || 'available'
     if (!fresh && !unborn) return
     label('ob-git-title',canInitEmpty?'空文件夹 · 可一键初始化 Git 与可信基线':fresh?'未初始化 Git · 不会自动执行 git init':'尚无提交 · 不要重复初始化')
     // cmd expands percent variables even inside quotes. Do not generate a
@@ -500,8 +668,8 @@
     if (fresh) commands.push('git init -b main')
     commands.push('git diff --cached --quiet','git commit --allow-empty -m "chore: initial baseline"')
     label('nongit-cmd-text',commands.join(' && '))
-    $('copy-nongit-cmd-btn').disabled=!safe
-    $('init-empty-dir-btn').disabled=busy||selecting||!canInitEmpty
+    $('copy-nongit-cmd-btn').disabled=!safe||initializing
+    $('copy-init-btn').disabled=initializing
   }
   function drawFolder() {
     const name=picker?.name ?? '尚未选择项目'
@@ -563,57 +731,64 @@
       body.append(head,el('span','ao-text-meta',detail));row.append(circle,body);entries.append(row)
     }
     drawGitGuide()
-    $('step2-next-btn').firstChild.data=confirmSettings?'确认设置并继续':'下一步：确认项目文件夹'
-    $('enter-workbench-btn').disabled=busy||selecting||!readyToEnter()
+    $('step2-next-btn').firstChild.data=confirmSettings?'确认设置并继续':'收起微调，确认项目文件夹'
+    syncFolderControls()
     label('step3-foot-status',confirmSettings?'请返回第二步确认当前项目设置':canEnter()?'只读预检通过 · '+name+(drafts.size?' · 将保存 '+drafts.size+' 项配置':''):picker?'目录尚未通过只读预检':'请选择本地项目文件夹')
     label('rail-meta-3',picker?name+(picker.isGit?' · Git 就绪':' · 需处理'):'尚未选择目录')
     label('ob-status-target','目标：'+path)
     addStepState()
   }
-  async function preflightRecent(id,focus=false) {
-    if (busy) return
-    const seq=++checked;clearError()
-    selecting=true;$('enter-workbench-btn').disabled=true
+
+  // Keep the native dialog, read-only preflight and init single-flight. A
+  // late dialog reply cannot arrive inside another operation, and no caller
+  // restores disabled attributes captured during some other operation.
+  async function readFolder(read,{allowCancel=false,onResult}={}) {
+    if (folderBusy()) return false
+    selecting=true
     try {
-      const target=await projects.preflight(id)
-      if(seq!==checked)return
-      selectTarget(target)
-      if(focus)all('[data-recent-id]').find(e=>e.dataset.recentId===id)?.focus()
-    } catch(e){if(seq===checked){selectTarget(null);fail(e)}}
-    finally {
-      if (seq===checked) {
-        selecting=false
-        drawGitGuide()
-        $('enter-workbench-btn').disabled=busy||!readyToEnter()
-      }
+      syncFolderControls()
+      const target=await read()
+      if (!target && allowCancel) return false // Native picker was cancelled; preserve the current target.
+      onResult?.()
+      selectTarget(target ?? null)
+      return Boolean(target)
+    } catch(e) {
+      selectTarget(null)
+      fail(e)
+      return false
+    } finally {
+      selecting=false
+      syncFolderControls()
     }
   }
-  async function browse(control) {
-    if (busy) return
-    return runControl(control,async()=>{
-      const seq=++checked
-      selecting=true;$('enter-workbench-btn').disabled=true
-      let target
-      try { target=await projects.pickFolder() }
-      catch(e) {if(seq===checked) selectTarget(null);throw e}
-      finally {if (seq===checked){selecting=false;$('enter-workbench-btn').disabled=busy||!readyToEnter()}}
-      if(!target||seq!==checked)return
-      selectTarget(target)
-      if (step===2 && !canEnter()) goTo(3)
-      else $('ob-tab-'+step).focus()
-    })
+  async function preflightRecent(id,focus=false) {
+    const selected=await readFolder(()=>projects.preflight(id),{onResult:()=>{
+      clearError()
+      if (initStage==='unconfirmed') initStage=''
+    }})
+    if (selected && focus) all('[data-recent-id]').find(e=>e.dataset.recentId===id)?.focus()
   }
-  function openWizard(n,origin) {
+  async function browse() {
+    if (!await readFolder(()=>projects.pickFolder(),{allowCancel:true,onResult:()=>{
+      if (initStage==='unconfirmed') {initStage='';clearError()}
+    }})) return
+    if (step===2 && !canEnter()) goTo(3)
+    else if (step!==3) $('ob-tab-'+step).focus()
+    if (step===3 && !initAction.hidden && !initAction.disabled) initAction.focus()
+  }
+  function openWizard(n=3,origin=null,{skipPreflightCurrent=false}={}) {
+    if (folderBusy()) return
     drafts.clear();closeEditor();choices()
     wizardOrigin=origin
     confirmSettings=false
-    if (current) picker=null
+    if (current) {picker=null;initStage=''}
     showGovernance()
-    if (current && n===1) void preflightRecent(current.id)
+    refreshGovernanceSummary()
+    if (current && !skipPreflightCurrent) void preflightRecent(current.id)
     setPopover(false)
     clearError()
     setScreen(true)
-    goTo(n)
+    goTo(n,false)
     drawFolder()
     if(!probeDone && !probing)void probe()
   }
@@ -622,7 +797,7 @@
     catch(e){fail(e)}
   }
   async function submit() {
-    if(!readyToEnter()||busy||selecting)return
+    if(folderBusy()||!readyToEnter())return
     if ((picker.governance?.readOnly || (picker.hasAo && !picker.governance)) && (drafts.size || roleNames.some(r=>roleSelect(r).value))) {
       goTo(2); fail('项目只读或设置尚未核实，请移除草稿并保留项目默认角色。'); return
     }
@@ -708,10 +883,13 @@
     entries[(idx+inc+entries.length)%entries.length].focus()
   })
   $('switcher-pick-folder').addEventListener('click',()=>{
-    openWizard(3,trigger)
-    void browse($('step3-browse-btn'))
+    openWizard(3,trigger,{skipPreflightCurrent:true})
+    void browse()
   })
-  $('switcher-reopen-onboarding').addEventListener('click',()=>openWizard(1,trigger))
+  $('switcher-reopen-onboarding').addEventListener('click',()=>openWizard(3,trigger))
+  $('ob-toggle-advanced-btn')?.addEventListener('click',()=>{
+    goTo(step===3?2:3,true)
+  })
   $('ob-step-list').addEventListener('click',e=>{
     const tab=e.target.closest('[data-step-target]')
     if(tab)goTo(Number(tab.dataset.stepTarget),false)
@@ -723,14 +901,15 @@
   document.addEventListener('keydown',e=>{
     if(e.ctrlKey&&!e.altKey && e.key.toLowerCase()==='o' && !$('dialog').open) {
       e.preventDefault()
-      if(wizard.hidden)openWizard(3,trigger)
+      if(folderBusy())return
+      if(wizard.hidden)openWizard(3,trigger,{skipPreflightCurrent:true})
       else goTo(3)
-      void browse($('step3-browse-btn'))
+      void browse()
       return
     }
     if(wizard.hidden||e.target.closest?.('input,textarea,select'))return
     if(e.altKey && ['1','2','3'].includes(e.key)) {e.preventDefault();goTo(Number(e.key))}
-    if(e.key==='Escape' && current && !busy){e.preventDefault();setScreen(false);(wizardOrigin ?? trigger).focus()}
+    if(e.key==='Escape' && current && !folderBusy()){e.preventDefault();setScreen(false);(wizardOrigin ?? trigger).focus()}
   })
   $('reprobe-btn').addEventListener('click',()=>{clearError();void probe()})
   for(const role of roleNames) {
@@ -738,7 +917,8 @@
     roleSelect(role).addEventListener('focus',()=>roleSummary(role))
   }
   for(const n of all('[data-focus-role]'))n.addEventListener('click',()=>roleSelect(n.dataset.focusRole).focus())
-  $('ob-pick-project').addEventListener('click',e=>void browse(e.currentTarget))
+  $('ob-pick-project').addEventListener('click',()=>void browse())
+  for (const box of switches) box.addEventListener('change',refreshGovernanceSummary)
   $('reset-roles-btn').addEventListener('click',()=>{
     const recommended=recommendRoles(usableProfiles())
     for(const role of roleNames) roleSelect(role).value=recommended[role]
@@ -756,41 +936,45 @@
   for(const [id,destination] of [['step1-next-btn',2],['step2-prev-btn',1],['step2-next-btn',3],['step3-prev-btn',2]]) {
     $(id).addEventListener('click',()=>{
       if (id==='step2-next-btn' && confirmSettings) {
-        if (busy || selecting) return
+        if (folderBusy()) return
         confirmSettings=false;clearError();drawFolder()
       }
       goTo(destination)
     })
   }
-  $('step3-browse-btn').addEventListener('click',e=>void browse(e.currentTarget))
-  $('pick-valid-git-btn').addEventListener('click',e=>void browse(e.currentTarget))
-  $('init-empty-dir-btn').addEventListener('click',e=>{
-    if (!picker || busy || selecting || picker.canInitEmpty!==true || typeof projects?.initEmpty!=='function') return
-    const targetId = picker.id
-    void runControl(e.currentTarget,async()=>{
-      const seq=++checked
-      picker={...picker,canInitEmpty:false} // One attempt per explicit folder pick, even on failure.
-      selecting=true;$('enter-workbench-btn').disabled=true;$('init-empty-dir-btn').disabled=true
-      try {
-        const next=await projects.initEmpty(targetId)
-        if (seq!==checked) return
-        selectTarget(next)
-        toast('已完成空文件夹初始化并建立初始提交')
-      } finally {
-        if (seq===checked) {selecting=false;drawFolder()}
-      }
-    })
+  $('step3-browse-btn').addEventListener('click',()=>void browse())
+  $('pick-valid-git-btn').addEventListener('click',()=>void browse())
+  $('init-empty-dir-btn').addEventListener('click',async()=>{
+
+    if (folderBusy() || !canInitPickedFolder()) return
+    const {id:targetId,path:targetPath} = picker
+    initializing=true
+    picker={...picker,canInitEmpty:false} // One attempt per explicit folder pick, even on failure.
+    initStage='initializing'
+    try {
+      clearError();drawFolder();initStatus.focus()
+      const next=await projects.initEmpty(targetId)
+      if (next?.id!==targetId || next.path!==targetPath) throw Error('初始化回执的目录不匹配，请重新预检。')
+      selectTarget(next)
+      initStage=canEnter() && picker?.repoState==='ready'?'ready':'unconfirmed'
+    } catch (error) {
+      initStage='unconfirmed'
+      fail(error)
+    } finally {
+      initializing=false
+      drawFolder()
+    }
   })
   $('recheck-folder-btn').addEventListener('click',()=>{if(picker)void preflightRecent(picker.id)})
   $('step3-copy-path-btn').addEventListener('click',()=>{if(picker)void copy(picker.path)})
   $('copy-nongit-cmd-btn').addEventListener('click',()=>void copy($('nongit-cmd-text').textContent))
   $('copy-init-btn').addEventListener('click',()=>void copy($('ob-project-init').textContent))
   $('enter-workbench-btn').addEventListener('click',submit)
-  $('ob-skip-btn').addEventListener('click',()=>{if(current&&!busy){setScreen(false);(wizardOrigin ?? trigger).focus()}})
+  $('ob-skip-btn').addEventListener('click',()=>{if(current&&!folderBusy()){setScreen(false);(wizardOrigin ?? trigger).focus()}})
   fetchList().then(data=>{
     if(current){setScreen(false);if(data.error)toast(data.error,{error:true});return}
     picker=data.suggested ?? null
-    openWizard(1,null)
+    openWizard(3,null)
     if (data.error) fail(data.error)
     else if (picker) void preflightRecent(picker.id)
   }).catch(e=>{setScreen(true);fail(e)})

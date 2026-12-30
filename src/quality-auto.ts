@@ -135,7 +135,8 @@ function* qualityDecision(store: Store, taskId: string, source: QualityAutoSourc
     return {taskId: task.id, runId: null, status: 'disabled'}
   }
   const since = Number(policy.autoQualityReviewSinceSeq ?? 0)
-  if (!Number.isSafeInteger(since) || since <= 0) {
+  if (!Number.isSafeInteger(since) || since < 0 ||
+      (since === 0 && (source === 'recovery' || store.get('runtimePolicy',{})?.autoQualityReview !== undefined))) {
     return {taskId: task.id, runId: null, status: 'not-activated', reason: '缺少启用时间'}
   }
 

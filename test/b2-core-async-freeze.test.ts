@@ -330,12 +330,12 @@ for(const reopen of [false,true]){
       writeFileSync(path.join(ctx.cwd,'slow.txt'),'epoch fixture\n')
       return {text:'fixture worker completed',sessionId:'epoch-worker'}
     })
-    const initial=await f.core.request('policy.save',{autoQualityReview:true})
+    const initial=await f.core.request('policy.save',{autoQualityReview:true,manualAcceptance:true})
     const parent=await task(f),gate=f.gate()
     await f.core.request('task.dispatch',{id:parent.id})
     try{
       await pingWhileHeld(f.core,gate)
-      await f.core.request('policy.save',{autoQualityReview:false})
+      await f.core.request('policy.save',{autoQualityReview:false,manualAcceptance:true})
       if(reopen){
         const policy=await f.core.request('policy.save',{autoQualityReview:true})
         assert.ok(policy.autoQualityReviewSinceSeq>initial.autoQualityReviewSinceSeq)

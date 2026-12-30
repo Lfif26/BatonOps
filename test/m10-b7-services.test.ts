@@ -524,9 +524,13 @@ test('business architecture links legacy accepted events with verified file chan
   const result = await loadProjectBusinessArchitecture(store)
   const [module] = result.graph.modules
   assert.deepEqual(module.acceptedCommits, [{
-    sha: accepted, taskIds: ['T-legacy-commit', 'T-legacy-merged'], paths: ['src/legacy.ts'], declaredModule: false
+    sha: accepted, taskIds: [], paths: ['src/legacy.ts'], declaredModule: false
   }])
-  assert.deepEqual(module.tasks.map(task => task.id), ['T-legacy-commit', 'T-legacy-merged'])
+  assert.deepEqual(module.tasks.map(task => task.id), [])
+  assert.deepEqual(result.historicalAttributions, [
+    {sha: accepted, taskId: 'T-legacy-merged', runId: null},
+    {sha: accepted, taskId: 'T-legacy-commit', runId: null}
+  ])
   assert.ok(result.graph.summary.unknownReasons.some(reason => reason.includes(unreachable)))
 })
 
@@ -732,7 +736,9 @@ test('B04-1/2 Core: dispatch during confirmation, SQL lag, pending request and s
         assert.match(item.reasons.join(' '), expected)
         assert.ok(existsSync(path.join(tree.cwd, 'README.md')))
       }
+      await core.request('policy.save', {strictSupervisorBinding: true, expectedRevision: 0})
       await assert.rejects(core.request('worktree.cleanup.execute', params, {codexThreadId: 'not-bound'}))
+      await core.request('policy.save', {strictSupervisorBinding: false, expectedRevision: 1})
       await assert.rejects(core.request('worktree.cleanup.execute', {...params, confirmations: []}), /非空/)
       await assert.rejects(core.request('worktree.cleanup.execute', {...params, confirmations: [confirmation, confirmation]}), /重复/)
       assert.equal((await core.request('worktree.cleanup.execute', {confirmations: [confirmation]}))[0].status, 'would_remove')
@@ -843,9 +849,19 @@ test('cleanup: paginated background enumeration is cancellable; legacy transport
   const value = candidate(second, tree.cwd)
   const sent: string[] = []
   const send = async (method: string) => { sent.push(method); return {root, version: 1} }
-  await requestAfterProjectHandshake(root, 'worktree.cleanup.plan', {}, 3000, send)
+  await assert.rejects(requestAfterProjectHandshake(root, 'worktree.cleanup.plan', {}, 3000, send),
+    {code: 'AO_PROTOCOL_VERSION'})
+  assert.deepEqual(sent, ['ping'])
+  sent.length = 0
   await assert.rejects(requestAfterProjectHandshake(root, 'worktree.cleanup.execute',
     {dryRun: false, confirmations: [value]}, 3000, send), {code: 'AO_PROTOCOL_VERSION'})
-  assert.deepEqual(sent, ['ping', 'worktree.cleanup.plan', 'ping'])
+  assert.deepEqual(sent, ['ping'])
+  const verifiedSent: string[] = []
+  const verifiedSend = async (method: string) => {
+    verifiedSent.push(method)
+    return {root, version: 1, enabledFeatures: ['repository.verification-v1']}
+  }
+  await requestAfterProjectHandshake(root, 'worktree.cleanup.plan', {}, 3000, verifiedSend)
+  assert.deepEqual(verifiedSent, ['ping', 'worktree.cleanup.plan'])
   assert.ok(existsSync(tree.cwd))
 })

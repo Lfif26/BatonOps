@@ -454,7 +454,14 @@ test('business RPC uses fixed project root, reports unknown, stays read-only and
   const accepted=git(root,['rev-parse','HEAD'])
   const noAcceptance=await ask()
   assert.equal(noAcceptance.sources.storedAcceptedCommits,0)
-  s.event('task.accepted','fixture acceptance',task.id,undefined,{changed:true,projectCommit:accepted})
+  const at='2026-01-01T00:00:00.000Z'
+  const attemptId='A-business-acceptance'
+  const runId='R-business-acceptance'
+  const profile=JSON.stringify({id:'dsh',name:'Fixture',adapter:'dsh',permissionMode:'workspace-write'})
+  s.db.prepare('INSERT INTO attempts(id,taskId,createdAt) VALUES(?,?,?)').run(attemptId,task.id,at)
+  s.db.prepare('INSERT INTO runs(id,taskId,attemptId,status,profile,startedAt,updatedAt) VALUES(?,?,?,?,?,?,?)')
+    .run(runId,task.id,attemptId,'succeeded',profile,at,at)
+  s.event('task.accepted','fixture acceptance',task.id,runId,{changed:true,projectCommit:accepted})
   const acceptedCount=before()
   const loaded=await ask()
   assert.equal(loaded.configStatus,'loaded')

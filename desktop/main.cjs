@@ -35,7 +35,7 @@ function trusted(event) {
 
 async function start() {
   const { projectPath, projectClient, CloseMonitor, checkedCommand, viewCommand, cleanText, projectPreflight, emptyInitIdentity,
-    RecentProjects, recentProjectId, checkedOnboardingRoles, saveOnboardingRoles, preferredSupervisor } = await helpers
+    RecentProjects, recentProjectId, checkedOnboardingRoles, saveOnboardingRoles, preferredSupervisor, probeCliAuthReadOnly } = await helpers
   const { historyView, applyHistoryAction, openSupervisorRoute, verifyPending } = await import('./intervention-main.mjs')
   const recent = new RecentProjects(
     path.join(sharedUserData,'recent-projects.json'),
@@ -174,7 +174,17 @@ async function start() {
   function handle(name,fn) {
     ipcMain.handle(name,async (event,...args)=>{
       try {return await fn(trusted(event),...args)}
-      catch (error) {throw Error(cleanText(String(error.message ?? '操作失败')))}
+      catch (error) {
+        const message = cleanText(String(error.message ?? '操作失败'))
+        if (name === 'board:call' && ['snapshot.summary','snapshot.delta'].includes(args[0])) {
+          // Electron serializes the message but discards custom Error properties.
+          const prefix = error.code === 'AO_SERVER_RESPONSE' ? '[AO_SERVER_RESPONSE] ' : ''
+          const summary = message.replace(/\bBasic\s+[^\s"',]+/gi,'Basic [已隐藏]')
+            .split(/[\r\n\u2028\u2029]/,1)[0].trim().slice(0,240)
+          throw Error(prefix + (summary || '快照读取失败'))
+        }
+        throw Error(message)
+      }
     })
   }
   function board(name,fn) {
@@ -203,9 +213,9 @@ async function start() {
     }
     if (method === 'supervisor.state') {
       const cfg = await state.client.call('profiles.state',{}).catch(()=>null)
-      if (cfg) return viewCommand(method,preferredSupervisor(result,cfg),{desktopVersion})
+      if (cfg) return viewCommand(method,preferredSupervisor(result,cfg),{desktopVersion,appDir:path.resolve(__dirname, '..')})
     }
-    return viewCommand(method,result,{desktopVersion})
+    return viewCommand(method,result,{desktopVersion,appDir:path.resolve(__dirname, '..')})
   })
   board('board:new-window', state => openWindow(state.selection))
   board('board:copy-session', async (state,id) => {
@@ -461,8 +471,26 @@ async function start() {
       throw Error('无法完成本机只读探测。请检查 Node 与适配器安装后重试。')
     })
     const raw = JSON.parse(stdout)
-    return {profiles:raw.profiles,plugins:raw.plugins.map(p=>({...p,message:cleanText(String(p.message ?? '')),
-      models:Array.isArray(p.models) ? p.models.map(m=>typeof m==='string'?m:m?.id).filter(safeModel).slice(0,128) : []}))}
+    const plugins = raw.plugins.map(p=>({...p,message:cleanText(String(p.message ?? '')),
+      models:Array.isArray(p.models) ? p.models.map(m=>typeof m==='string'?m:m?.id).filter(safeModel).slice(0,128) : []}))
+    const authProbe = await probeCliAuthReadOnly(plugins).catch(()=>null)
+    const authById = new Map((authProbe?.items ?? []).map(item=>[item.id,item]))
+    const enrichedPlugins = plugins.map(p=>{
+      const info = authById.get(p.id)
+      const state = info?.authState ?? (p.available ? 'ready' : 'missing')
+      return {...p, authState: state, ...(info?.loginCommand ? {loginCommand: info.loginCommand} : {})}
+    })
+    const enabledPlugins = enrichedPlugins.filter(p=>p.enabled!==false)
+    const authState = authProbe ?? {
+      items: enabledPlugins.map(p=>({
+        id: p.id, title: p.title ?? p.id, authState: p.authState, ...(p.loginCommand ? {loginCommand: p.loginCommand} : {})
+      })),
+      allReady: enabledPlugins.length > 0 && enabledPlugins.every(p=>p.authState==='ready'),
+      readyCount: enabledPlugins.filter(p=>p.authState==='ready').length,
+      unauthenticatedCount: enabledPlugins.filter(p=>p.authState==='installed_unauthenticated').length,
+      missingCount: enabledPlugins.filter(p=>p.authState==='missing').length,
+    }
+    return {profiles:raw.profiles,plugins:enrichedPlugins,authState}
   })().finally(()=>{probing=undefined}))
 
   async function departureStatus(state) {

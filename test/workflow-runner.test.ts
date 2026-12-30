@@ -143,7 +143,7 @@ function runnerFixture(store: Store, validProfiles = ['dsh', 'reviewer'], failDi
 
 test.after(() => {
   for (const store of stores) { try { store.db.close() } catch {} }
-  for (const root of roots) rmSync(root, {recursive: true, force: true})
+  for (const root of roots) rmSync(root, {recursive: true, force: true, maxRetries: 5, retryDelay: 50})
 })
 
 test('按步骤顺序创建独立辅助工单，等待验收后才进入下一阶段', () => {

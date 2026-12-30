@@ -9,6 +9,49 @@
   background: var(--ao-bg-canvas);
 }
 
+/* Shared by the workspace, legacy board summary and legacy dialog. */
+.ms-ownership {
+  display: grid;
+  gap: var(--ao-space-1);
+  margin-block: var(--ao-space-1);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  padding: var(--ao-space-2) var(--ao-space-3);
+  border: var(--ao-border-w) solid var(--ao-border-hairline);
+  border-inline-start-width: var(--ao-stripe-w);
+  border-radius: var(--ao-radius-sm);
+  background: var(--ao-bg-surface-2);
+  color: var(--ao-text-primary);
+  font-size: var(--ao-fs-body);
+}
+.ms-ownership p, .ms-ownership ol { margin: 0; }
+.ms-ownership ol { padding-inline-start: var(--ao-space-5); list-style: decimal; }
+.ms-ownership[data-ownership="external_unapproved"], .ms-ownership[data-ownership="unknown"] {
+  border-color: var(--ao-warning-border);
+  background: var(--ao-warning-bg);
+  color: var(--ao-warning-fg);
+}
+.ms-ownership[data-ownership="recovery_required"] {
+  border-color: var(--ao-danger-border);
+  background: var(--ao-danger-bg);
+  color: var(--ao-danger-fg);
+}
+
+/* The classic summary card can stay light under the dark theme; pair this hint's colors. */
+.milestones-summary .ms-summary-unavailable {
+  color: var(--ao-text-muted);
+  background: var(--ao-bg-canvas);
+  padding: var(--ao-space-1) var(--ao-space-2);
+  border-radius: var(--ao-radius-sm);
+}
+
+.ms-template-guide {
+  display: grid;
+  justify-items: start;
+  gap: var(--ao-space-2);
+  overflow-wrap: anywhere;
+}
+
 @scope (.ao-governance-mq) {
   .gov-mq-head, .gov-mq-actions {
     display: flex;
@@ -743,6 +786,85 @@
     white-space: normal;
   }
   .gov-phase-seg:focus-visible { outline-offset: calc(var(--ao-focus-w) * -1); }
+
+  /* Compact the chrome above the business area, not its text or controls. */
+  .gov-ms-page { gap: var(--ao-space-2); }
+  .gov-ms-page .gov-mq-head__copy {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    column-gap: var(--ao-space-3);
+  }
+  .gov-ms-page .gov-mq-head__copy > p { margin: 0; }
+  .gov-ms-page .ms-ownership:is([data-ownership="managed"],[data-ownership="managed_sections"],
+      [data-ownership="copy_to_managed"],[data-ownership="readonly_display"]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: var(--ao-space-2);
+    margin: 0;
+  }
+  .gov-ms-page .gov-ms-overview {
+    gap: var(--ao-space-1) var(--ao-space-2);
+    padding: var(--ao-space-2);
+  }
+  .gov-ms-page .gov-ms-overview[data-versioned] { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .gov-ms-page :is(.gov-ms-overview__head,.gov-phase-strip) { grid-column: 1 / -1; }
+  .gov-ms-page .gov-ms-overview__head h3 { margin-block: 0; }
+  .gov-ms-page .gov-ms-version {
+    gap: var(--ao-space-1) var(--ao-space-2);
+    min-inline-size: 0;
+    padding: var(--ao-space-1) var(--ao-space-2);
+  }
+  .gov-ms-page .gov-phase-strip[data-grouped] { grid-auto-columns: minmax(calc(var(--ao-space-12) * 2),1fr); }
+  .gov-ms-page .gov-phase-seg { padding: var(--ao-space-2); }
+  .gov-ms-page .gov-ms-detail { gap: var(--ao-space-2); padding: var(--ao-space-3); }
+  .gov-ms-page .gov-ms-detail__head { padding-block-end: var(--ao-space-1); }
+  .gov-ms-page .gov-ms-detail__title h3 { margin-block: 0; }
+  @container ao-mq (max-width: 560px) {
+    .gov-ms-page .gov-ms-overview[data-versioned] { grid-template-columns: minmax(0,1fr); }
+  }
+  .gov-ms-business {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    gap: var(--ao-space-2);
+  }
+  .gov-ms-business > section {
+    padding: var(--ao-space-3);
+    gap: var(--ao-space-1);
+    border: var(--ao-border-w) solid var(--ao-border-default);
+    border-radius: var(--ao-radius-sm);
+    color: var(--ao-text-primary);
+    background: var(--ao-bg-surface-2);
+  }
+  .gov-ms-business :is(h4,p,ul) { margin: 0; }
+  .gov-ms-lines { padding-inline-start: var(--ao-space-4); }
+  .gov-ms-work-summary, .gov-ms-verification__bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ao-space-1) var(--ao-space-3);
+    align-items: center;
+    font-size: var(--ao-fs-meta);
+    color: var(--ao-text-primary);
+    overflow-wrap: anywhere;
+  }
+  .gov-ms-work-summary progress {
+    inline-size: var(--ao-space-12);
+    max-inline-size: 100%;
+    accent-color: var(--ao-accent-solid);
+  }
+  .gov-ms-verification__bar {
+    padding: var(--ao-space-1) var(--ao-space-2);
+    background: var(--ao-bg-surface-2);
+  }
+  .gov-ms-verification__bar[data-warning] {
+    background: var(--ao-warning-bg);
+    border-inline-start: var(--ao-space-1) solid var(--ao-warning-border);
+  }
+  .gov-ms-verification__body:not([hidden]) { display: grid; gap: var(--ao-space-2); }
+  @container ao-mq (max-width: 560px) {
+    .gov-ms-business { grid-template-columns: 1fr; }
+  }
 
   @container ao-mq (max-width: 1080px) {
     .gov-ms-facts { grid-template-columns: repeat(2,minmax(0,1fr)); }

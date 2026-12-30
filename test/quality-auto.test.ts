@@ -78,6 +78,7 @@ async function waitTask(core: Core, taskId: string, status: string) {
 }
 
 async function prepare(core: Core) {
+  await core.request('policy.save', {manualAcceptance: true})
   await core.request('module.save', {id: 'docs', enabled: false})
   await core.request('module.save', {id: 'review', enabled: true, profileId: 'dsh'})
   await core.request('module.save', {id: 'git', enabled: true, profileId: 'dsh'})
@@ -88,9 +89,12 @@ function childOf(core: Core, parentId: string, kind: string) {
 }
 
 async function close(core: Core) {
-  try { await core.request('shutdown', {mode: 'stop'}) } catch {}
-  await delay(150)
-  try { core.store.db.close() } catch {}
+  if (!core.store.db.isOpen) return
+  let idle = false
+  core.onIdleClose = () => { idle = true }
+  await core.request('shutdown', {mode: 'stop'})
+  await eventually(() => idle && core.live.size === 0, '测试 Core 完成收尾', 15000)
+  core.store.db.close()
 }
 
 async function cleanup(cores: Core[], root: string) {
@@ -258,6 +262,7 @@ test('GA-UX 默认自动审查不借用 Worker；绑定配置后只处理新交�
     return {text:'提交文件',sessionId:'worker-' + ctx.cwd.length}
   }, root)
   t.after(() => cleanup([core],root))
+  await core.request('policy.save', {manualAcceptance: true})
   const deliver = async (title:string) => {
     const task = await core.request('task.create',{title,prompt:'写入 answer.txt',acceptance:'核对文件',profileId:'dsh'})
     await core.request('task.dispatch',{id:task.id})

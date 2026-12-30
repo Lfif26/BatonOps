@@ -198,15 +198,29 @@ export interface SharedReadonlyInput {
   old?: any
 }
 
+const SHARED_READONLY_DISALLOWED_ADAPTERS = new Set(['acp'])
+
 /**
- * 共享只读只适用于普通、只读、适配器明确支持 read-only 的首次或再次分析。
- * 可写、角色、文档、流程派生、显式流程步骤、工作树继承和项目根有本地改动时都保留独立工作树。
+ * 适配器是否具备可核验的 OS 级只读沙箱隔离，从而有资格直接使用共享项目根。
+ * ACP 仅靠协议回调软拦截，无法向 Core 证明底层进程处于 OS 级只读沙箱，必须强制使用独立工作树。
+ */
+export function adapterAllowsSharedReadonly(adapter: unknown): boolean {
+  if (typeof adapter !== 'string') return true
+  return !SHARED_READONLY_DISALLOWED_ADAPTERS.has(adapter.trim().toLowerCase())
+}
+
+/**
+ * 共享只读只适用于普通、只读、适配器明确支持 read-only 且具备可靠隔离的首次或再次分析。
+ * 可写、ACP、角色、文档、流程派生、显式流程步骤、工作树继承和项目根有本地改动时都保留独立工作树。
  */
 export function checkSharedReadonly(input: SharedReadonlyInput): SharedReadonlyCheck {
   if (input.inherited) return {ok: false, reason: '从其它工作树继承的执行保留独立工作树'}
   if (input.derived) return {ok: false, reason: '角色、文档或流程派生的执行保留独立工作树'}
   if ((input.taskKind || 'worker') !== 'worker') return {ok: false, reason: '非普通开发工单保留独立工作树'}
   if (input.profile?.permissionMode !== 'read-only') return {ok: false, reason: '执行配置不是只读，需要独立工作树'}
+  if (!adapterAllowsSharedReadonly(input.profile?.adapter)) {
+    return {ok: false, reason: 'ACP 适配器不提供 OS 级可验证只读沙箱隔离，强制使用独立工作树'}
+  }
   if (!Array.isArray(input.capabilities) || !input.capabilities.includes('read-only')) {
     return {ok: false, reason: '适配器未明确声明 read-only 能力'}
   }

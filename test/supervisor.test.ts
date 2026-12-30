@@ -690,3 +690,35 @@ test('面板在核心未提供 supervisor.state 时明确报错而不是伪造�
   assert.ok(root.textContent.includes('读取总控状态失败') || root.textContent.includes('未知操作'))
   assert.ok(!root.textContent.includes('核心已连接'))
 })
+
+test('总控仅引用当前 Run 的有效验收',()=>{
+  const snapshot={tasks:[{id:'T-a',status:'done'}],runs:[{id:'new',taskId:'T-a',status:'succeeded'}],
+    events:[{seq:1,type:'task.accepted',taskId:'T-a',runId:'old',message:'旧交付'},
+      {seq:2,type:'task.accepted',taskId:'T-a',runId:'new',message:'历史补记',data:{historicalOnly:true}}]}
+  assert.deepEqual(supervisorSummary(snapshot).accepted,[])
+  snapshot.events.push({seq:3,type:'task.accepted',taskId:'T-a',runId:'new',message:'本次'})
+  assert.equal(supervisorSummary(snapshot).accepted[0].summary,'本次')
+})
+
+test('总控当前验收不随 180 条事件窗口滚出，排除历史补记',{skip:realCoreSkip},async t=>{
+  const {core,close,attempts}=liveCore(t)
+  try{
+    const s=core.store
+    const {id}=await core.request('task.create',{title:'持久凭据',prompt:'测试',acceptance:'完成',profileId:'dsh'})
+    await core.request('task.dispatch',{id})
+    await waitFor(()=>attempts.length===1)
+    attempts[0].finish()
+    await waitFor(()=>s.task(id).status==='review')
+    const run=s.latest(id)
+    s.markTask(id,'done')
+    s.transaction(()=>{
+      s.event('task.accepted','当前有效',id,run.id)
+      for(let i=0;i<200;i++)s.event('routine','普通事件')
+      s.event('task.accepted','历史补记',id,run.id,{historicalOnly:true})
+    })
+    assert.ok(!s.recent().some(e=>e.message==='当前有效'))
+    const {summary}=await core.request('supervisor.state')
+    assert.equal(summary.state.acceptedTasks,1)
+    assert.equal(summary.accepted[0].summary,'当前有效')
+  }finally{await close()}
+})

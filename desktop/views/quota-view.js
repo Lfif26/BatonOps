@@ -8,7 +8,7 @@ const text = value => typeof value === 'string' ? value.trim() : ''
 const number = value => typeof value === 'number' && Number.isFinite(value) && value >= 0
 const count = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : unknown
 const harnessNames = new Map([
-  ['codex','Codex CLI'],['dsh','DSH / DeepSeek'],['opencodex','OpenCodex'],['gemini','Gemini CLI'],
+  ['codex','Codex CLI'],['dsh','DSH / DeepSeek'],['opencodex','OpenCodex'],['acp','Antigravity / ACP'],['gemini','Gemini CLI'],
 ])
 const sourceNames = new Map([['dsh-cost-meter','dsh-cost-meter'],['dsh','DSH']])
 const levelOrder = ['unknown','safe','warn','exhausted']
@@ -53,6 +53,15 @@ function quotaWindows(report, adapter) {
     return [['5 小时窗口（primary · 5h）',legacyPrimary ? report : null],['周窗口（secondary · 7d）',null]]
   }
   return [['订阅窗口额度',null]]
+}
+
+const degradedBridgeHealth = new Set(['timeout','service_unavailable','unavailable','read_failed','unsupported_method','invalid_response','busy'])
+function costBridgeNote(bridge) {
+  if (!record(bridge) || typeof bridge.health !== 'string' || !bridge.health || ['ok','no_record'].includes(bridge.health)) return ''
+  if (bridge.health === 'missing_service') return '未配置费用服务（missing_service），未采集到的费用与余额为未知，不影响任务执行。'
+  // Never surface raw health/message strings from unknown or older providers.
+  const status = degradedBridgeHealth.has(bridge.health) ? '费用桥暂不可用' : '费用桥状态未识别'
+  return status + '，本轮未采集到的费用与余额为未知，不影响任务执行。若持续出现，请检查费用桥配置。'
 }
 
 function projectKey(summary) {
@@ -364,6 +373,8 @@ export function createQuotaView({ container, call, onRefresh }) {
     }
     table.append(head,rowsHost)
     const nodes = [card,coverageRow]
+    const bridgeNote = costBridgeNote(summary?.bridge)
+    if (bridgeNote) nodes.push(issueNote(bridgeNote))
     if (unknownEvidence) nodes.push(issueNote('存在未报告费用（unreported_usage）：缺失账单保持「未知」，已计量金额仅代表已报告部分，不按 0 或耗时补齐。'))
     if (budget?.corrupt) nodes.push(issueNote('费用台账无法核验：不显示未经验证的支出。'))
     if (costError) nodes.push(issueNote(costError))

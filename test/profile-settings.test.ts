@@ -50,6 +50,36 @@ test('审批方式仅允许原生 Codex 工作区配置，旧配置保持默认�
     '项目上限只在有效配置上回退，不改写已保存配置')
 })
 
+test('ACP 自动模式公开可见，保存调度审批时清除继承的自动模式', async t => {
+  const core = new Core(project(), new Registry())
+  t.after(() => core.store.db.close())
+  const saved = await core.request('profile.save', {
+    id: 'acp-auto', name: 'ACP 自动模式', adapter: 'acp', permissionMode: 'read-only',
+    approvalsReviewer: 'user', acpMode: ' AUTO ', acpArgs: '[]',
+  })
+  const visible = (await core.request('profiles.state')).profiles.find(profile => profile.id === saved.id)
+  assert.equal(visible.acpMode, 'auto')
+  assert.equal(visible.permissionMode, 'read-only')
+  assert.equal(visible.approvalsReviewer, undefined)
+  assert.equal(visible.acpArgs, undefined)
+
+  const rename = await core.request('profile.save', {id: saved.id, name: 'ACP 自动模式改名', expectedRevision: saved.revision})
+  assert.equal(publicProfile(rename).acpMode, 'auto')
+  const manual = await core.request('profile.save', {
+    id: saved.id, expectedRevision: rename.revision, permissionMode: 'workspace-write', approvalsReviewer: 'user',
+  })
+  assert.equal(manual.approvalsReviewer, 'user')
+  assert.equal(core.profile(saved.id).acpMode, undefined)
+  assert.equal(publicProfile(manual).acpMode, undefined)
+
+  const explicit = await core.request('profile.save', {
+    id: saved.id, expectedRevision: manual.revision, approvalsReviewer: 'user', acpMode: 'auto',
+  })
+  assert.equal(explicit.acpMode, 'auto')
+  assert.equal(publicProfile(explicit).approvalsReviewer, undefined)
+  assert.equal(publicProfile({...explicit, acpMode: 'custom-native-mode'}).acpMode, undefined)
+})
+
 test('共享预设保留审批方式字段', () => {
   const portable = portableProfile(new Registry(), {id: 'codex-auto', name: 'Codex 自动审批', adapter: 'codex',
     permissionMode: 'workspace-write', approvalsReviewer: 'auto_review'}, '共享 Codex 自动审批')
@@ -100,7 +130,7 @@ test('provider 标识在保存、公开与可移植投影中一致，非法值�
   const before = core.store.profiles().find(p=>p.id===source.id)
   for (const provider of [null,42,false,{},'C:\\fixture','/tmp/fixture','../foo','https://fixture.invalid',
     'name=value','name@host','open ai','a\nb','openai\n','a\tb','a\x00b','a\x7fb','_local','a'.repeat(81),
-    '\x73k-fixture-only','ao_sup_'+'0'.repeat(64)]) {
+    ['sk','fixture-only'].join('-'),'ao_sup_'+'0'.repeat(64)]) {
     const input = {...source,provider}
     assert.throws(()=>saveExecutionProfile(core.store,registry,input),/provider 标识无效/)
     assert.throws(()=>portableProfile(registry,input,source.name),/provider 标识无效/)

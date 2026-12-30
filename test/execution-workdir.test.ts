@@ -88,6 +88,14 @@ test('相对工作目录拒绝绝对、越界、元数据目录和指向外部�
   }
 })
 
+async function closeCore(core: Core) {
+  let idle = false
+  core.onIdleClose = () => { idle = true }
+  await core.request('shutdown', {mode: 'stop'})
+  await waitFor(() => idle, 'Core 收尾完成')
+  core.store.db.close()
+}
+
 test('正常派发使用 src 实际执行目录，恢复与历史沿用同一 Run 快照；Git 交付根仍为工作树根', async t => {
   const seen: Array<{cwd: string; worktree?: string; prompt: string; sessionId?: string}> = []
   const history: Array<{cwd: string; worktree?: string}> = []
@@ -105,7 +113,8 @@ test('正常派发使用 src 实际执行目录，恢复与历史沿用同一 Ru
       return {mode: 'fixture', description: 'fixture', actions: []}
     },
   }))
-  t.after(() => { try { core.store.db.close() } catch {} })
+  t.after(() => closeCore(core))
+  await core.request('policy.save', {manualAcceptance: true})
 
   await core.request('profile.save', {id: 'dsh', workdir: './src'})
   assert.equal(core.store.profiles().find(profile => profile.id === 'dsh')?.workdir, 'src')
@@ -116,6 +125,7 @@ test('正常派发使用 src 实际执行目录，恢复与历史沿用同一 Ru
   })
   await core.request('task.dispatch', {id: task.id})
   await waitFor(() => seen.length === 1 && core.store.task(task.id).status === 'review', '首次执行完成')
+  await waitFor(() => core.live.size === 0, '首次执行收尾')
 
   const first = core.store.latest(task.id)
   const expectedRoot = realpathSync(first.cwd)
@@ -170,13 +180,15 @@ test('默认配置与旧 Run 仍从独立工作树根启动，历史也回到原
       return {mode: 'fixture', description: 'fixture', actions: []}
     },
   }))
-  t.after(() => { try { core.store.db.close() } catch {} })
+  t.after(() => closeCore(core))
+  await core.request('policy.save', {manualAcceptance: true})
 
   const task = await core.request('task.create', {
     title: '默认目录', prompt: '默认执行', acceptance: '核对', profileId: 'dsh',
   })
   await core.request('task.dispatch', {id: task.id})
   await waitFor(() => seen.length === 1 && core.store.task(task.id).status === 'review', '默认执行完成')
+  await waitFor(() => core.live.size === 0, '默认执行收尾')
   const first = core.store.latest(task.id)
   assert.equal(seen[0].cwd, realpathSync(first.cwd))
   assert.equal(seen[0].worktree, first.cwd)

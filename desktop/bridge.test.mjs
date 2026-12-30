@@ -7,8 +7,11 @@ import fs, { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, rmdir, syml
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import vm from 'node:vm'
-import { checkedOnboardingRoles, saveOnboardingRoles, boundSupervisorTarget, checkedCommand, cleanText, CloseMonitor, drainComplete, nativeThread, projectClient, projectPath, RecentProjects, viewCommand, viewSnapshot } from './bridge.mjs'
+import { checkedOnboardingRoles, saveOnboardingRoles, boundSupervisorTarget, checkedCommand, cleanText, CloseMonitor, drainComplete, nativeThread, probeCliAuthReadOnly, projectClient, projectPath, RecentProjects, viewCommand, viewSnapshot } from './bridge.mjs'
 import { openSupervisorRoute } from './intervention-main.mjs'
+
+const fixtureAuthorization = ['Bearer', 'fixture-token'].join(' ')
+const fixtureThread = id => 'codex://threads/' + id
 
 test('预加载入口把看板复制的文本交给主进程', async () => {
   const source = await readFile(new URL('preload.cjs', import.meta.url), 'utf8')
@@ -50,6 +53,34 @@ test('工单写操作透传冻结的 Run 和任务修订，过期响应保留给
   assert.deepEqual(checkedCommand('task.cancel',{id:'T',expectedRunId:null}),{id:'T',expectedRunId:null})
 })
 
+test('桌面桥按原值传递合法验收见证，拒绝非法值并保留旧调用', () => {
+  const input = {id:'T',revision:'head/tree',summary:'验收',expectedRunId:'R',expectedRevision:3}
+  const approval = 'Ab09'.repeat(16)
+  assert.deepEqual(checkedCommand('task.accept',input),input)
+  assert.deepEqual(checkedCommand('task.accept',Object.assign(Object.create({approval}),input)),input)
+  assert.deepEqual(checkedCommand('task.accept',{...input,approval,targetBranch:'other',force:true}),{...input,approval})
+  for (const invalid of [undefined,null,false,42,{},[approval],'','z'.repeat(64),
+    approval.slice(1),approval+'a',' '+approval,approval+' ','\n'+approval,approval+'\n',
+    approval+'\r\n',approval+'\u2028',approval.slice(0,-1)+'\0']) {
+    assert.throws(() => checkedCommand('task.accept',{...input,approval:invalid}),/approval/)
+  }
+})
+
+test('桌面复核按字段投影验收见证，脱敏分支并维持旧目标隔离', () => {
+  const original = {diff:'Bearer [已隐藏]',revision:'head/tree',runId:'R',taskRevision:3,truncated:true}
+  const approval = 'aB'.repeat(32)
+  const raw = {...original,diff:fixtureAuthorization,targetBranch:'fixture/token=display-fixture',
+    targetHead:'f'.repeat(40),approval,sessionToken:'hidden-fixture',internal:'hidden-fixture'}
+  assert.deepEqual(viewCommand('task.review',raw),{...original,targetBranch:'fixture/token=[已隐藏]',targetHead:raw.targetHead,approval})
+  assert.deepEqual(viewCommand('task.review',{...raw,targetHead:'e'.repeat(64)}),
+    {...original,targetBranch:'fixture/token=[已隐藏]',targetHead:'e'.repeat(64),approval})
+  assert.deepEqual(viewCommand('task.review',{...raw,stale:true}),{stale:true})
+  for (const [targetHead,invalidProof] of [['f'.repeat(39),false],['f'.repeat(65),{}],
+    ['f'.repeat(40)+'\n',approval+'\n'],['f'.repeat(39)+'\0','g'.repeat(64)],[null,undefined]]) {
+    assert.deepEqual(viewCommand('task.review',{...raw,targetBranch:{value:'fixture'},targetHead,approval:invalidProof}),original)
+  }
+})
+
 test('总控路由保留空生命周期的修订号、严格校验版本并返回请求结果', () => {
   const state = {current:null,history:[],summary:{},bindingRevision:8,controlRevision:9}
   assert.deepEqual(viewCommand('supervisor.state',state),state)
@@ -74,9 +105,10 @@ test('总控路由保留空生命周期的修订号、严格校验版本并返�
 })
 
 test('总控入口按绑定或历史选择器打开，Run 无原生链接时返回记录目标', async () => {
-  const id = 'bound:codex:\x73k-fixture-identifier'
-  const native = {targetKey:'\x73k-fixture-target-key',runId:'\x73k-fixture-run-id',sessionId:'\x73k-fixture-session-id'}
-  const state = viewCommand('supervisor.state',{current:{id,native},history:[{id,native,reason:'\x42earer fixture-token'}],summary:{}})
+  const fixtureId = field => 'sk-fixture-' + field
+  const id = 'bound:codex:' + fixtureId('identifier')
+  const native = {targetKey:fixtureId('target-key'),runId:fixtureId('run-id'),sessionId:fixtureId('session-id')}
+  const state = viewCommand('supervisor.state',{current:{id,native},history:[{id,native,reason:fixtureAuthorization}],summary:{}})
   assert.equal(state.current.id,id)
   assert.deepEqual(state.current.native,native)
   assert.equal(state.history[0].id,id)
@@ -90,21 +122,21 @@ test('总控入口按绑定或历史选择器打开，Run 无原生链接时返�
   assert.equal(projection.project.supervisor.nativeLink,null)
   assert.equal(projection.project.supervisor.canOpen,true)
   const calls = [], opened = [], copied = []
-  let reply = {kind:'url',url:'\x63odex://threads/archived',sessionId:'archived'}
+  let reply = {kind:'url',url:fixtureThread('archived'),sessionId:'archived'}
   const client = {async call(method,params) { calls.push([method,params]); return method === 'snapshot' ? raw : reply }}
   const open = selector => openSupervisorRoute(client,selector,
     {openExternal:async url => opened.push(url)},{writeText:text => copied.push(text)})
   assert.deepEqual(await open(undefined),{kind:'run',runId:'R'})
   assert.deepEqual(await open({historyId:id,url:'file:///forbidden'}),{kind:'url'})
   assert.deepEqual(calls,[['snapshot',{}],['supervisor.open',{historyId:id}]])
-  assert.deepEqual(opened,['\x63odex://threads/archived'])
+  assert.deepEqual(opened,[fixtureThread('archived')])
   reply = {kind:'copy',sessionId:'external-dsh'}
   assert.deepEqual(await open({}),{kind:'copy'})
   assert.deepEqual(copied,['external-dsh'])
-  reply = {kind:'url',url:'codex://threads/current',sessionId:'archived'}
+  reply = {kind:'url',url:fixtureThread('current'),sessionId:'archived'}
   await assert.rejects(open({historyId:id}),/地址无效/)
   await assert.rejects(open({historyId:false}))
-  assert.deepEqual(opened,['\x63odex://threads/archived'])
+  assert.deepEqual(opened,[fixtureThread('archived')])
 })
 
 test('顶栏沿用核心归属冲突并拒绝过期窗口，历史选择器仍交核心解析', async () => {
@@ -114,7 +146,7 @@ test('顶栏沿用核心归属冲突并拒绝过期窗口，历史选择器仍�
   const client = {async call(method,selector) {
     if (method === 'snapshot') return raw
     assert.deepEqual(selector,{historyId:'verified'})
-    return {kind:'url',url:'\x63odex://threads/history-session',sessionId:'history-session'}
+    return {kind:'url',url:fixtureThread('history-session'),sessionId:'history-session'}
   }}
   const open = selector => openSupervisorRoute(client,selector,{openExternal:url => opened.push(url)},
     {writeText:id => copied.push(id)})
@@ -136,7 +168,7 @@ test('顶栏沿用核心归属冲突并拒绝过期窗口，历史选择器仍�
   assert.deepEqual([opened,copied],[[],[]])
   raw.project.supervisorConflict = conflict
   await open({historyId:'verified'})
-  assert.deepEqual(opened,['\x63odex://threads/history-session'])
+  assert.deepEqual(opened,[fixtureThread('history-session')])
 })
 
 test('项目路径以启动方的工作目录为准', () => {
@@ -150,6 +182,21 @@ test('页面仅能调用看板操作，服务端管理和任意额外参数不�
   assert.deepEqual(checkedCommand('task.create',{title:'单',prompt:'写',acceptance:'检',profileId:'p',dependencies:['a','a']}),
     {title:'单',prompt:'写',acceptance:'检',profileId:'p',dependencies:['a']})
   assert.throws(() => checkedCommand('task.create',{title:'单',prompt:'写',acceptance:'检',profileId:'p',dependencies:'a'}))
+})
+
+test('建单限制只透传显式布尔与合法暂缓原因，回执仅公开工单 ID',()=>{
+  const base = {title:'单',prompt:'写',acceptance:'检'}
+  const send = extra => checkedCommand('task.create',{...base,...extra})
+  assert.deepEqual(send({}),base)
+  for (const extra of [{manualAcceptance:false},{manualAcceptance:true},{mergeHold:false},
+    {mergeHold:true},{manualAcceptance:true,mergeHold:true,reason:'等待复核'},
+    {mergeHold:true,reason:'事'.repeat(500)}]) assert.deepEqual(send(extra),{...base,...extra})
+  for (const key of ['manualAcceptance','mergeHold']) for (const value of [null,undefined,0,1,'true',{},[]])
+    assert.throws(()=>send({[key]:value}),new RegExp(key))
+  for (const bad of [{reason:'说明'},{mergeHold:false,reason:'说明'},...['','  ',null,undefined,0,'超'.repeat(501),
+    '控制'+String.fromCharCode(0x85),'多行\n原因'].map(reason=>({mergeHold:true,reason}))])
+    assert.throws(()=>send(bad),/暂缓合入原因/)
+  assert.deepEqual(viewCommand('task.create',{id:'T-new',prompt:'not duplicated'}),{id:'T-new'})
   assert.throws(() => checkedCommand('task.changes',{id:'1',message:' '}))
   assert.throws(() => checkedCommand('task.steer',{id:'1'}))
   assert.deepEqual(checkedCommand('task.resume',{id:'T',fromRunId:'R-old'}),{id:'T',fromRunId:'R-old'})
@@ -169,6 +216,12 @@ test('页面仅能调用看板操作，服务端管理和任意额外参数不�
   assert.throws(() => checkedCommand('task.accept',{id:'1',summary:'通过'}))
   assert.deepEqual(checkedCommand('task.accept',{id:'1',summary:'通过',revision:0}),{id:'1',summary:'通过',revision:0})
   assert.deepEqual(checkedCommand('run.answer',{id:'r',requestId:'42/0',value:'拒绝'}),{id:'r',requestId:'42/0',value:'拒绝'})
+  const batch = {id:'r',requestId:'42/1'}
+  assert.deepEqual(checkedCommand('run.answer',{...batch,cancel:true}),{...batch,cancel:true})
+  assert.deepEqual(checkedCommand('run.answer',{...batch,value:'cancelled'}),{...batch,value:'cancelled'})
+  assert.throws(()=>checkedCommand('run.answer',{...batch,value:'cancelled',cancel:'true'}))
+  const projected = viewSnapshot({project:{},tasks:[],runs:[{id:'r',pendingRequests:[{hasStagedApproval:true},{hasStagedApproval:'yes'}]}]})
+  assert.deepEqual(projected.runs[0].pendingRequests,[{hasStagedApproval:true},{}])
   assert.deepEqual(checkedCommand('plugins.set',{id:'opencodex',enabled:false}),{id:'opencodex',enabled:false})
   assert.throws(() => checkedCommand('plugins.set',{id:'opencodex',enabled:'false'}))
   assert.deepEqual(checkedCommand('policy.save',{maxRepairRounds:4}),{maxRepairRounds:4})
@@ -710,7 +763,7 @@ test('完整快照保留版本分组和 canonical 阶段，不扩大里程碑其
   const groups = [{id:'v1.1',stageIds:['M12'],counts:{accepted:1},verifiedCount:0,defaultCollapsed:false}]
   const stages = [{id:'M12',displayId:'M1',versionGroup:'v1.1'}]
   const projected = viewSnapshot({project:{path:'fixture'},tasks:[],runs:[],events:[],profiles:[],plugins:[],
-    milestones:{groups,stages,currentId:'M12',unrelated:'omit'}})
+    milestones:{groups,stages,currentId:'M12',unrelated:'omit',ownership:{status:'managed'}}})
   assert.deepEqual(projected.milestones.groups,groups)
   assert.deepEqual(projected.milestones.stages,stages)
   assert.equal(projected.milestones.unrelated,undefined)
@@ -783,5 +836,425 @@ test('M12-05a 验收历史标志仅接受真布尔值，兼容旧快照及窄读
     assert.equal(viewCommand('snapshot.delta',{meta:raw}).meta.lastAcceptance.historicalOnly,expected)
     assert.equal(viewCommand('snapshot.delta',{summary:raw}).summary.lastAcceptance.historicalOnly,expected)
     assert.equal(lastAcceptance.historicalOnly,historicalOnly)
+  }
+})
+
+
+test('经典快照保留真实恢复归属，锁定计划正文不进入桌面',async t=>{
+  const {loadMilestones} = await import('../src/milestones.ts')
+  const parent = await realpath(tmpdir())
+  const root = await mkdtemp(path.join(parent,'m87b-'))
+  t.after(async()=>{
+    const checked = await realpath(root)
+    assert.equal(checked,root)
+    assert.equal(path.dirname(checked),parent)
+    await rm(checked,{recursive:true,force:true})
+    await assert.rejects(lstat(checked),{code:'ENOENT'})
+  })
+  const docs = path.join(root,'docs')
+  await mkdir(docs)
+  await writeFile(path.join(docs,'开发计划.md'),'SECRET_PLAN_WILL_NOT_BE_RENDERED')
+  await writeFile(path.join(docs,'开发计划.md.ao.lock'),'')
+  const model = loadMilestones(root)
+  assert.equal(model.ownership.status,'recovery_required')
+  const result = viewCommand('snapshot',{project:{path:'fixture'},tasks:[],milestones:model})
+  assert.deepEqual(result.milestones,{ownership:model.ownership})
+  assert.match(result.milestones.ownership.message,/发布未完成|原件备份/)
+  assert.doesNotMatch(JSON.stringify(result.milestones),/SECRET_PLAN|stages|groups|currentId/)
+})
+
+test('经典里程碑快照只允许已知归属和安全文本，保护和部分投影不读取正文',()=>{
+  const call = milestones => viewCommand('snapshot',{project:{path:'fixture'},tasks:[],milestones}).milestones
+  const body = {path:'docs/开发计划.md',stages:[{id:'M16',displayId:'M4',planStatus:'待验收',
+    acceptance:{source:'evidence',result:'manifest-change',commits:['a'.repeat(40)]}}],
+    counts:{total:1},groups:[{id:'v1',stageIds:['M16']}],currentId:'M16',updatedAt:'fixture'}
+  assert.deepEqual(call({...body,ownership:{status:'managed'}}),{...body,ownership:{status:'managed'}})
+  assert.deepEqual(call(body),{ownership:{status:'unknown',message:'当前服务未提供计划归属核验，已隐藏计划正文；请关闭旧服务并升级后重试'}})
+  for (const status of ['managed','readonly_display','copy_to_managed','managed_sections']) {
+    assert.deepEqual(call({...body,ownership:{status}}),{...body,ownership:{status}})
+    assert.deepEqual(call({ownership:{status},get groups(){assert.fail('unsafe partial projection read')}}),{ownership:{status}})
+  }
+  for (const status of ['absent','external_unapproved','reference_only','recovery_required']) {
+    const input = {ownership:{status,message:'Authorization: fixture-secret',extras:{something:'private'}}}
+    for (const field of Object.keys(body)) Object.defineProperty(input,field,{get(){assert.fail('protected read: '+field)}})
+    assert.deepEqual(call(input),{ownership:{status,message:'Authorization: [已隐藏]'}})
+  }
+  for (const ownership of [null,undefined,[],{},'managed',{status:'future'},{status:['managed']},Object.create({status:'managed'})]) {
+    assert.deepEqual(call({...body,ownership}),{ownership:{status:'unknown',message:'当前服务未提供计划归属核验，已隐藏计划正文；请关闭旧服务并升级后重试'}})
+  }
+  for (const message of [false,{},'a'.repeat(2049),'fixture\u202Ehidden','fixture\x00hidden']) {
+    assert.deepEqual(call({...body,ownership:{status:'external_unapproved',message}}),{ownership:{status:'external_unapproved'}})
+  }
+})
+
+test('清理桥仅接收分页与有界精确凭据，返回脱敏结构',()=>{
+  const id='wt-'+'a'.repeat(64),fingerprint='b'.repeat(64),one={id,fingerprint}
+  const plan=p=>checkedCommand('worktree.cleanup.plan',p),execute=p=>checkedCommand('worktree.cleanup.execute',p)
+  assert.deepEqual(plan({offset:0,limit:200}),{offset:0,limit:200})
+  for(const bad of [{limit:0},{limit:201},{offset:-1},{offset:0.5},{path:'x'}])assert.throws(()=>plan(bad))
+  for(const bad of [{},{confirmations:[]},{confirmations:Array(201).fill(one)},{confirmations:[one,one]},
+    {confirmations:[{...one,path:'x'}]},{confirmations:[{id}]},{confirmations:[{...one,id:' '}]},
+    {confirmations:[one],dryRun:0},{confirmations:[one],force:true}])assert.throws(()=>execute(bad))
+  for(const dryRun of [false,true])assert.deepEqual(execute({confirmations:[one],dryRun}),{confirmations:[one],dryRun})
+  for(const method of ['worktree.cleanup.plan','worktree.cleanup.execute'])
+    assert.deepEqual(viewCommand(method,{id,fingerprint,accessToken:'secret'}),one)
+})
+
+test('里程碑宽窄读缺失归属与未知归属时均不读取计划正文',()=>{
+  for (const owner of [undefined,{status:'future'}]) {
+    const plan = owner ? {ownership:owner} : {}
+    for (const key of ['path','stages','groups','counts','currentId','updatedAt'])
+      Object.defineProperty(plan,key,{enumerable:true,get(){assert.fail('unverified plan read: '+key)}})
+    const full = {project:{path:'fixture'},tasks:[],milestones:plan}
+    const hidden = {ownership:{status:'unknown',message:'当前服务未提供计划归属核验，已隐藏计划正文；请关闭旧服务并升级后重试'}}
+    assert.deepEqual(viewCommand('snapshot',full).milestones,hidden)
+    assert.deepEqual(viewCommand('snapshot.summary',full).milestones,hidden)
+    assert.deepEqual(viewCommand('snapshot.delta',{mode:'changes',meta:full}).meta.milestones,hidden)
+    assert.deepEqual(viewCommand('snapshot.delta',{mode:'full_rebuild',summary:full}).summary.milestones,hidden)
+    assert.deepEqual(viewCommand('milestones.state',plan),hidden)
+  }
+  const readable = {ownership:{status:'managed'},stages:[{id:'M1',title:'获准阶段'}],counts:{total:1}}
+  assert.deepEqual(viewCommand('milestones.state',readable),readable)
+})
+
+test('桥接遮盖带引号凭据与历史部分脱敏尾段，保留普通后续文本',()=>{
+  const p = 'pass' + 'word=', k = 'API_' + 'KEY=', h = '[已隐藏]'
+  const a = 'dummy ' + 'quoted', b = 'dummy,' + 'quoted', c = 'example_' + 'tail', d = 'beta' + 'XYZ'
+  const input = [p+'"'+a+'"',k+"'"+b+"'",p+h+' '+c+'"',k+'[redacted],'+d+"'",'file: src/path.ts'].join('; ')
+  const expected = [p+h,k+h,p+h,k+h,'file: src/path.ts'].join('; ')
+  const snap = {project:{path:'fixture'},tasks:[],events:[{message:input}]}
+  assert.equal(cleanText(input),expected)
+  assert.equal(viewSnapshot(snap).events[0].message,expected)
+  assert.equal(viewCommand('snapshot.summary',{recentEvents:[{message:input}]}).recentEvents[0].message,expected)
+  assert.equal(cleanText(expected),expected)
+  for (const copy of [p+h+' 已处理，查看 src/path.ts',k+'[redacted], see "src/path.ts"',p+h+' C:\\project\\src\\path.ts'])
+    assert.equal(cleanText(copy),copy)
+})
+
+test('桥接只在显式截断时隐藏无结束引号的历史凭据尾段，并保留句末标点',()=>{
+  const k='pass'+'word=', alt='API_'+'KEY=', mark='[已隐藏]', tail='cut_'+'tail'
+  const cropped=k+mark+' '+tail
+  const complete=alt+'[redacted],'+tail+"'。接着读 src/path.ts"
+  const events=[{seq:1,messagePreview:cropped,messageLength:cropped.length+12},
+    {seq:2,message:cropped,truncated:true},{seq:3,message:complete}]
+  const check = items => {
+    assert.equal(items[0].messagePreview,k+mark)
+    assert.equal(items[1].message,k+mark)
+    assert.equal(items[2].message,alt+mark+'。接着读 src/path.ts')
+    assert.doesNotMatch(JSON.stringify(items),/cut_tail/)
+  }
+  check(viewCommand('snapshot',{project:{path:'fixture'},tasks:[],events}).events)
+  check(viewCommand('snapshot.summary',{recentEvents:events}).recentEvents)
+  check(viewCommand('snapshot.taskDetail',{events:{items:events}}).events.items)
+  const ordinary = k+mark+' 查询 src/path.ts'
+  assert.equal(cleanText(ordinary),ordinary)
+  assert.deepEqual(viewCommand('snapshot.summary',{diagnostics:['普通前缀',ordinary]}).diagnostics,['普通前缀',ordinary])
+})
+
+
+test('M20-07 桥接保留完整脱敏标记后的合法后缀，并遮盖直接拼接的值',()=>{
+  const key='pass'+'word=', mask='[已隐藏]', marker='direct'+'Fixture', tick=String.fromCharCode(96)
+  const suffixes=['','&&ok','|ok','.',':',tick+'code'+tick,'；继续','。','<ok','>ok','(ok)',']','}',' 正常文本']
+  const examples=['[已隐藏]','[redacted]'].flatMap(label=>suffixes.map(suffix=>key+label+suffix))
+  const bad=[key+mask+marker,key+'[redacted]'+marker,key+'abc'+String.fromCharCode(39)+marker,key+'abc"'+marker,
+    key+'"'+marker+' value"',key+"'"+marker+" value'"]
+  const samples=[...examples,...bad], expected=[...examples,...bad.map(()=>key+mask)]
+  for(const [i,input] of samples.entries()) assert.equal(cleanText(input),expected[i])
+  const result=viewCommand('snapshot.taskDetail',{events:{items:samples.map(message=>({message}))}})
+  assert.deepEqual(result.events.items.map(ev=>ev.message),expected)
+})
+
+test('桥接同步投影四条带连续 Base64 的事件，保留后文并遮盖凭据', t => {
+  const base64 = 'QWIw'.repeat(4_750)
+  const messages = [
+    'output ' + base64,
+    'ACCESS_TOKEN="fixture value"; output ' + base64,
+    'request.API-KEY: [ReDaCtEd],fixture-tail" && echo ' + base64,
+    'password=[已隐藏] && echo "' + base64 + '"'
+  ]
+  const input = {events:{items:messages.map((message,i) => ({seq:i+1,message}))}}
+  const start = performance.now()
+  const result = viewCommand('snapshot.taskDetail',input)
+  const elapsed = performance.now() - start
+  t.diagnostic(`viewCommand: ${elapsed.toFixed(2)} ms`)
+  assert.ok(elapsed < 100, `viewCommand took ${elapsed.toFixed(2)} ms`)
+  assert.deepEqual(result.events.items,[
+    {seq:1,message:messages[0]},
+    {seq:2,message:'ACCESS_TOKEN=[已隐藏]; output ' + base64},
+    {seq:3,message:'request.API-KEY: [已隐藏] && echo ' + base64},
+    {seq:4,message:messages[3]}
+  ])
+})
+
+test('桥接线性扫描连续 Base64、反斜杠和长引号值', t => {
+  const base64 = 'QWIw'.repeat(5_000)
+  const backslashes = '\\'.repeat(20_000)
+  const cases = [
+    ['Base64',base64,base64],
+    ['反斜杠',backslashes,backslashes],
+    ['带引号赋值','password="' + backslashes + '" && echo ok','password=[已隐藏] && echo ok'],
+    ['旧标记尾段','password=[已隐藏] ' + backslashes + '" && echo ok','password=[已隐藏] && echo ok']
+  ]
+  for (const [label,input,expected] of cases) {
+    const start = performance.now()
+    const actual = cleanText(input)
+    const elapsed = performance.now() - start
+    t.diagnostic(`${label}: ${elapsed.toFixed(2)} ms`)
+    assert.ok(elapsed < 100, `${label} took ${elapsed.toFixed(2)} ms`)
+    assert.equal(actual,expected)
+  }
+})
+
+test('M20-07 桌面不静默丢失验收、幂等或未开放的交付模式字段',()=>{
+  const base={title:'单',prompt:'写',acceptance:'检'}
+  const save = fields=>checkedCommand('policy.save',{expectedRevision:2,...fields})
+  assert.deepEqual(save({}),{expectedRevision:2})
+  for(const manualAcceptance of [true,false]) assert.deepEqual(save({manualAcceptance}),{expectedRevision:2,manualAcceptance})
+  for(const manualAcceptance of [null,undefined,'false',0,1,{},[]]) assert.throws(()=>save({manualAcceptance}),/manualAcceptance/)
+  assert.deepEqual(checkedCommand('task.create',base),base)
+  const send=fields=>checkedCommand('task.create',{...base,...fields})
+  assert.deepEqual(send({requestId:'create-fixture:7'}),{...base,requestId:'create-fixture:7'})
+  for(const requestId of ['',0,false,null,undefined,' ','bad\nvalue',{id:'x'},'a'.repeat(161)]) {
+    assert.throws(()=>send({requestId}),/requestId|操作 ID/)
+  }
+  for(const deliveryMode of ['strict','fast',null,undefined,'',false]) assert.throws(()=>send({deliveryMode}),/deliveryMode/)
+  assert.throws(()=>checkedCommand('task.mergeGate',{}),/无效操作/)
+})
+test('桌面快照和增量仅投影受信程序目录与安全主控入口', async () => {
+  const {viewCommand} = await import('./bridge.mjs')
+  const options = {appDir:'C:/AO'}
+  const save = fields => checkedCommand('policy.save',{expectedRevision:2,autoDispatch:true,...fields})
+  assert.deepEqual(save({}),{expectedRevision:2,autoDispatch:true})
+  for (const strictSupervisorBinding of [true,false]) {
+    assert.deepEqual(save({strictSupervisorBinding}),{expectedRevision:2,autoDispatch:true,strictSupervisorBinding})
+  }
+  for (const strictSupervisorBinding of [null,undefined,'true','false',0,1,{},[]]) {
+    assert.throws(()=>save({strictSupervisorBinding}),/strictSupervisorBinding/)
+  }
+
+  // 已绑定 codex / opencodex 自动补齐安全 nativeLink；非 codex 或存在冲突时置空
+  for (const [supervisor,expectedLink,extra] of [
+    [{threadId:'bound-1',harness:'codex',revision:2},'codex://threads/bound-1',{}],
+    [{threadId:'bound-2',harness:'opencodex',revision:3},'codex://threads/bound-2',{}],
+    [{threadId:'bound-3',harness:'dsh',revision:1},null,{}],
+    [{threadId:'bound-4',harness:'codex',revision:1},null,{supervisorConflict:'归属冲突'}],
+    [{threadId:'bound-5',harness:'codex',revision:1},null,{supervisorMigrationConflict:'迁移冲突'}],
+  ]) {
+    const raw = {tasks:[],project:{policy:{strictSupervisorBinding:true},supervisor,...extra},supervisor}
+    const delta = viewCommand('snapshot.delta',{meta:raw,summary:raw},options)
+    for (const out of [viewCommand('snapshot',raw,options),viewCommand('snapshot.summary',raw,options),delta.meta,delta.summary]) {
+      assert.equal(out.project.appDir,options.appDir)
+      assert.equal(out.project.policy.strictSupervisorBinding,true)
+      assert.equal(out.project.supervisor.nativeLink,expectedLink)
+    }
+  }
+
+  // lastExternalSupervisor 仅接受 codex/opencodex 的 codex://threads/<threadId>，拒绝 dsh:// 与非法协议
+  for (const [lastExternalSupervisor,expected] of [
+    [{harness:'codex',threadId:'123',link:'codex://threads/123',updatedAt:'2026-12-26T00:00:00Z'},'codex://threads/123'],
+    [{harness:'opencodex',threadId:'456',updatedAt:'2026-12-26T00:00:00Z'},'codex://threads/456'],
+    [{harness:'codex',threadId:'123',link:'codex://threads/other'},null],
+    [{harness:'dsh',threadId:'abc',link:'dsh://session/abc'},null],
+    [{harness:'codex',threadId:'123',link:'dsh://session/123'},null],
+    [{harness:'codex',threadId:'123',link:'file:///etc'},null],
+    [{harness:'codex',threadId:'123',link:'http://host'},null],
+    [{harness:'codex',threadId:'123',link:'javascript:bad'},null],
+    [{harness:'codex',threadId:'123',link:'codex://a?x'},null],
+  ]) {
+    const supervisor = {lastExternalSupervisor,concurrentNotice:{at:'2026-12-26T00:00:00Z'}}
+    const raw = {tasks:[],project:{policy:{strictSupervisorBinding:true},supervisor},supervisor}
+    const delta = viewCommand('snapshot.delta',{meta:raw,summary:raw},options)
+    for (const out of [viewCommand('snapshot',raw,options),viewCommand('snapshot.summary',raw,options),delta.meta,delta.summary]) {
+      for (const info of [out.project.supervisor,out.supervisor]) {
+        assert.equal(info.lastExternalSupervisor.link,expected)
+        assert.equal(info.concurrentNotice.at,supervisor.concurrentNotice.at)
+      }
+    }
+  }
+})
+
+test('主控跳转路由支持已绑定、未绑最近外部会话，并拦截目标变化或冲突', async () => {
+  let raw = {
+    project:{supervisor:{threadId:'bound-1',harness:'codex',revision:2},supervisorControlRevision:4},
+    supervisor:{lastExternalSupervisor:null},
+    runs:[],tasks:[]
+  }
+  const opened = [], copied = []
+  const client = {async call(method) { assert.equal(method,'snapshot'); return raw }}
+  const open = selector => openSupervisorRoute(client,selector,
+    {openExternal:async url => opened.push(url)},{writeText:text => copied.push(text)})
+
+  // 1. 已绑定 codex（无显式 nativeLink）直接补齐并打开
+  assert.deepEqual(await open({expectedBindingRevision:2,expectedControlRevision:4}),{kind:'url'})
+  assert.deepEqual(opened,['codex://threads/bound-1'])
+
+  // 2. 未绑定但有合法最近外部 codex / opencodex 会话
+  raw = {
+    project:{supervisor:null,supervisorControlRevision:4},
+    supervisor:{lastExternalSupervisor:{harness:'codex',threadId:'ext-1',updatedAt:'2026-12-26T00:00:00Z'}},
+    runs:[],tasks:[]
+  }
+  assert.deepEqual(await open({expectedBindingRevision:0,expectedExternalThreadId:'ext-1',expectedControlRevision:4}),{kind:'url'})
+  raw.supervisor.lastExternalSupervisor = {harness:'opencodex',threadId:'ext-2',link:'codex://threads/ext-2',updatedAt:'2026-12-26T00:00:00Z'}
+  assert.deepEqual(await open({expectedBindingRevision:0,expectedExternalThreadId:'ext-2',expectedControlRevision:4}),{kind:'url'})
+  assert.deepEqual(opened,['codex://threads/bound-1','codex://threads/ext-1','codex://threads/ext-2'])
+
+  // 3. 目标变化、已绑定、非 codex 协议、修订漂移与冲突均拒绝且不打开
+  await assert.rejects(open({expectedBindingRevision:0,expectedExternalThreadId:'ext-stale',expectedControlRevision:4}),/最近主控会话已变化/)
+  await assert.rejects(open({expectedBindingRevision:0,expectedExternalThreadId:'ext-2',expectedControlRevision:3}),/总控入口目标已变化/)
+  raw.supervisor.lastExternalSupervisor = {harness:'dsh',threadId:'ext-dsh',link:'dsh://threads/ext-dsh',updatedAt:'2026-12-26T00:00:00Z'}
+  await assert.rejects(open({expectedBindingRevision:0,expectedExternalThreadId:'ext-dsh',expectedControlRevision:4}),/最近主控会话已变化/)
+  raw.supervisor.lastExternalSupervisor = {harness:'codex',threadId:'ext-2',updatedAt:'2026-12-26T00:00:00Z'}
+  raw.project.supervisor = {threadId:'bound-new',harness:'codex',revision:0}
+  await assert.rejects(open({expectedBindingRevision:0,expectedExternalThreadId:'ext-2',expectedControlRevision:4}),/最近主控会话已变化/)
+  raw.project.supervisor = null
+  raw.project.supervisorConflict = '检测到总控冲突'
+  await assert.rejects(open({expectedBindingRevision:0,expectedExternalThreadId:'ext-2',expectedControlRevision:4}),/检测到总控冲突/)
+  assert.deepEqual(opened,['codex://threads/bound-1','codex://threads/ext-1','codex://threads/ext-2'])
+  assert.deepEqual(copied,[])
+})
+
+test('M22-02 严格只读 CLI 三态探测区分 ready / installed_unauthenticated / missing，绝不读取或回显凭据明文且不写用户目录', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ao-auth-probe-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const home = path.join(root, 'home')
+  const binDir = path.join(root, 'bin')
+  await mkdir(path.join(home, '.codex'), { recursive: true })
+  await mkdir(path.join(home, '.claude'), { recursive: true })
+  await mkdir(binDir, { recursive: true })
+
+  // Synthetic secret marker placed in credential file & env: must NEVER be read or echoed.
+  const secretMarker = ['sk', 'synthetic', 'never', 'read', '0123456789abcdef'].join('-')
+  const envMarker = ['sk', 'synthetic', 'env', 'never', 'echo', '9876543210'].join('-')
+  const codexAuth = path.join(home, '.codex', 'auth.json')
+  const claudeEmptyCred = path.join(home, '.claude', '.credentials.json')
+  await writeFile(codexAuth, JSON.stringify({ token: secretMarker }))
+  await writeFile(claudeEmptyCred, '') // 0-byte file must NOT count as authenticated
+  const ext = process.platform === 'win32' ? '.cmd' : ''
+  const claudeBin = path.join(binDir, 'claude' + ext)
+  await writeFile(claudeBin, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\n', { mode: 0o755 })
+
+  const beforeCodex = await lstat(codexAuth)
+  const beforeHomeEntries = (await readdir(home)).sort()
+
+  const readFileCalls = []
+  const origReadFile = fs.readFile
+  fs.readFile = (...args) => { readFileCalls.push(args[0]); return origReadFile(...args) }
+  syncBuiltinESMExports()
+  t.after(() => { fs.readFile = origReadFile; syncBuiltinESMExports() })
+
+  const probe = await probeCliAuthReadOnly(
+    [
+      { id: 'codex', title: 'Codex App Server', available: true, enabled: true },
+      { id: 'dsh', title: 'DeepSeek Harness', available: false, version: '0.9.0', enabled: true },
+      { id: 'acp', title: 'Antigravity ACP', available: false, enabled: true },
+    ],
+    {
+      homeDir: home,
+      env: { PATH: binDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+    }
+  )
+
+  assert.equal(readFileCalls.length, 0, 'probeCliAuthReadOnly must never call fs.readFile')
+  const serialized = JSON.stringify(probe)
+  assert.equal(serialized.includes(secretMarker), false, 'must never echo credential file contents')
+  assert.equal(serialized.includes(home), false, 'must never echo local home paths')
+  assert.deepEqual((await readdir(home)).sort(), beforeHomeEntries, 'must never modify user home directory')
+  assert.equal((await lstat(codexAuth)).mtimeMs, beforeCodex.mtimeMs, 'must never modify auth file')
+
+  const byId = Object.fromEntries(probe.items.map(item => [item.id, item]))
+  assert.deepEqual(byId.codex, { id: 'codex', title: 'Codex', authState: 'ready' })
+  assert.deepEqual(byId.dsh, { id: 'dsh', title: 'DSH', authState: 'installed_unauthenticated', loginCommand: 'dsh login' })
+  assert.deepEqual(byId.acp, { id: 'acp', title: 'Antigravity', authState: 'missing' })
+  assert.deepEqual(byId.claude, { id: 'claude', title: 'Claude', authState: 'installed_unauthenticated', loginCommand: 'claude login' })
+  assert.deepEqual(byId.gemini, { id: 'gemini', title: 'Gemini', authState: 'missing' })
+  assert.equal(probe.allReady, false)
+  assert.equal(probe.readyCount, 1)
+  assert.equal(probe.unauthenticatedCount, 2)
+  assert.equal(probe.missingCount, 2)
+
+  // All-ready scenario + env presence check without echoing env secret value.
+  await writeFile(claudeEmptyCred, '{"ok":true}')
+  const allReady = await probeCliAuthReadOnly(
+    [
+      { id: 'codex', available: true, enabled: true },
+      { id: 'dsh', available: true, enabled: true },
+      { id: 'acp', available: true, enabled: true },
+      { id: 'claude', available: true, enabled: true },
+      { id: 'gemini', available: true, enabled: true },
+    ],
+    {
+      homeDir: home,
+      env: { PATH: binDir, GEMINI_API_KEY: envMarker },
+    }
+  )
+  assert.equal(allReady.allReady, true)
+  assert.equal(allReady.readyCount, 5)
+  assert.equal(JSON.stringify(allReady).includes(envMarker), false, 'must never echo env key values')
+
+  // Permission-denied stat safely degrades without throwing.
+  const denied = await probeCliAuthReadOnly(
+    [{ id: 'codex', available: true, enabled: true }, { id: 'acp', available: true, enabled: true }],
+    {
+      homeDir: home,
+      env: { PATH: binDir },
+      stat: async () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }) },
+    }
+  )
+  const deniedById = Object.fromEntries(denied.items.map(item => [item.id, item]))
+  assert.equal(deniedById.codex.authState, 'installed_unauthenticated')
+  assert.equal(deniedById.codex.loginCommand, 'codex login')
+  assert.equal(deniedById.acp.authState, 'installed_unauthenticated')
+  assert.equal(deniedById.acp.loginCommand, 'agy --login')
+  assert.equal(deniedById.gemini.authState, 'missing')
+})
+
+test('P1-03: bridge 完整透传 ACP 审批标准决定值与脱敏后的 optionDetails，并允许双向回传', () => {
+  const secret = ['sk-', 'bridge-acp-secret-1234567890'].join('')
+  const raw = {
+    project: { name: 'ACPBridge', path: 'C:\\Project', permissionMode: 'workspace-write' },
+    tasks: [{ id: 'T-1', title: 'ACP 审批', status: 'running', revision: 1 }],
+    runs: [{
+      id: 'R-1',
+      taskId: 'T-1',
+      status: 'waiting_user',
+      adapter: 'acp',
+      live: true,
+      pendingRequests: [{
+        requestId: 'acp-perm-123456',
+        question: 'ACP 权限审批：Write demo.ts',
+        tool: 'edit',
+        command: `edit demo.ts token=${secret}`,
+        decisions: ['accept', 'acceptForSession', 'decline', 'cancelled'],
+        options: ['accept', 'acceptForSession', 'decline', 'cancelled'],
+        optionDetails: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once', extraSecret: secret },
+          { optionId: 'allow-always', name: `Always token=${secret}`, kind: 'allow_always' },
+          { optionId: 'reject-once', name: 'Reject once', kind: 'reject_once' },
+        ],
+      }],
+    }],
+    events: [],
+  }
+
+  const snap = viewSnapshot(raw)
+  const req = snap.runs[0].pendingRequests[0]
+  assert.deepEqual(req.decisions, ['accept', 'acceptForSession', 'decline', 'cancelled'])
+  assert.deepEqual(req.options, ['accept', 'acceptForSession', 'decline', 'cancelled'])
+  assert.equal(req.tool, 'edit')
+  assert.equal(req.command.includes(secret), false)
+  assert.deepEqual(req.optionDetails, [
+    { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'allow-always', name: 'Always token=[已隐藏]', kind: 'allow_always' },
+    { optionId: 'reject-once', name: 'Reject once', kind: 'reject_once' },
+  ])
+  assert.equal(JSON.stringify(req).includes(secret), false)
+
+  for (const decision of ['accept', 'acceptForSession', 'decline', 'cancelled']) {
+    assert.deepEqual(checkedCommand('run.answer', { id: 'R-1', requestId: 'acp-perm-123456', value: decision }), {
+      id: 'R-1',
+      requestId: 'acp-perm-123456',
+      value: decision,
+    })
   }
 })

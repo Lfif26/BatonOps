@@ -47,6 +47,7 @@ export interface ProjectBusinessArchitectureResult {
     milestoneCommits: number
     storedAcceptedCommits: number
   }
+  historicalAttributions: HistoricalAttribution[]
   graph: BusinessArchitectureGraph
 }
 
@@ -357,10 +358,11 @@ async function resolveMilestoneCommits(
   return acceptances
 }
 
-function storedAcceptances(store: BusinessArchitectureStore, unknownReasons: string[]): BusinessArchitectureAcceptance[] {
+type HistoricalAttribution={sha:string;taskId:string;runId:string|null}
+function storedAcceptances(store: BusinessArchitectureStore, unknownReasons: string[], history:HistoricalAttribution[]): BusinessArchitectureAcceptance[] {
   let rows: any[]
   try {
-    rows = store.db?.prepare("SELECT taskId,runId,data FROM events WHERE type='task.accepted' ORDER BY seq").all() ?? []
+    rows = store.db?.prepare("SELECT taskId,runId,data,(SELECT id FROM runs WHERE taskId=e.taskId ORDER BY rowid DESC LIMIT 1) AS currentRunId FROM events e WHERE type='task.accepted' ORDER BY seq").all() ?? []
   } catch {
     unknownReasons.push('无法读取 Store 中的 task.accepted 验收事件')
     return []
@@ -385,7 +387,11 @@ function storedAcceptances(store: BusinessArchitectureStore, unknownReasons: str
       unknownReasons.push('Store 中存在缺少提交 SHA 或工单的已验收事件')
       continue
     }
-    acceptances.push({sha: String(sha).toLowerCase(), taskIds: [taskId]})
+    // Preserve reachable historical commits without assigning a current task pass.
+    const historical=('historicalOnly' in data&&data.historicalOnly!==false)||
+      !row.runId||row.runId!==row.currentRunId
+    if(historical)history.push({sha:String(sha).toLowerCase(),taskId,runId:row.runId??null})
+    acceptances.push({sha: String(sha).toLowerCase(), taskIds: historical?[]:[taskId]})
   }
   return acceptances
 }
@@ -457,7 +463,8 @@ export async function loadProjectBusinessArchitecture(
 
   const milestone = readMilestone(milestonePath, unknownReasons)
   const milestoneAccepted = await resolveMilestoneCommits(root, milestone, timeoutMs, unknownReasons)
-  const storeAccepted = storedAcceptances(store, unknownReasons)
+  const history:HistoricalAttribution[]=[]
+  const storeAccepted = storedAcceptances(store, unknownReasons, history)
   const mergedAccepted = mergeAcceptances([
     ...configAccepted,
     ...milestoneAccepted,
@@ -475,6 +482,7 @@ export async function loadProjectBusinessArchitecture(
     }),
     configured ? worktreeFiles(root, timeoutMs) : null
   ])
+  const reachable=new Set(graph.modules.flatMap(module=>module.acceptedCommits.map(commit=>commit.sha)))
   const pathUnknowns: string[] = []
   for (const module of graph.modules) {
     const reasons = declarationUnknowns(module, worktree)
@@ -498,6 +506,7 @@ export async function loadProjectBusinessArchitecture(
     configStatus,
     configError,
     unknownReasons: [...new Set(unknownReasons)],
+    historicalAttributions:history.filter(item=>reachable.has(item.sha)),
     sources: {
       taskCount: mergedTasks.size,
       configAcceptedCommits: configAccepted.length,

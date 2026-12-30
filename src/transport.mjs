@@ -63,13 +63,13 @@ function checkProjectHandshake(root,ping) {
 const timeoutError=()=>Object.assign(new Error('调度服务响应超时'),{code:'AO_TIMEOUT'})
 const longMethods=new Set(['task.review','task.accept','assurance.request'])
 export const repositoryVerificationFeature='repository.verification-v1'
-// Legacy services may be inspected and shut down. New RPCs default to requiring GA-01.
-const legacyReadMethods=new Set([
-  'snapshot','snapshot.summary','snapshot.delta','snapshot.taskDetail','architecture.business','telemetry.stats',
-  'milestones.state','watchdog.state','advisor.state','worktree.inventory','worktree.cleanup.plan','workflow.view','events','events.wait',
-  'docs.list','docs.read','profiles.state','presets.state','routing.recommend','supervisor.state',
-  'supervisor.wake.state','cost.budget.state','task.details','publication.inspect','operation.status'
-])
+export const deliveryMergeGateFeature='delivery.merge-gate-v1'
+export const deliveryVerifyDecoupledFeature='delivery.verify-decoupled-v1'
+export const milestonesOwnershipFeature='milestones.ownership-v1'
+const legacyReadMethods=new Set(['publication.inspect','operation.status'])
+const planMethods=new Set(['snapshot','snapshot.summary','snapshot.delta','docs.read',
+  'milestones.state','milestones.brief','milestones.init','milestones.adopt','milestones.update',
+  'milestones.flush','milestones.pending','milestones.discard'])
 export const isLongOperation=method=>longMethods.has(method)
 // Reserve more than a Git window (default 60s) plus preparation/recovery.
 // Multiple server stages can outlast this client wait; loss of the reply
@@ -91,8 +91,15 @@ export async function requestAfterProjectHandshake(root,method,params,timeoutMs,
   const stopping=method==='shutdown'&&['stop','drain'].includes(params?.mode)
   if(!features.includes(repositoryVerificationFeature)&&!legacyReadMethods.has(method)&&!stopping)
     throw Object.assign(Error('当前调度服务缺少 GA-01 仓库核验能力，请关闭旧调度服务并用新版重启后继续'),{code:'AO_PROTOCOL_VERSION'})
+  const needsGate=method==='task.mergeGate'||method==='task.accept'||
+    (method==='task.create'&&['manualAcceptance','mergeHold','reason','deliveryMode'].some(key=>params?.[key]!==undefined))||
+    (method==='policy.save'&&params?.manualAcceptance!==undefined)
+  if((needsGate&&!features.includes(deliveryMergeGateFeature))||
+    (method==='task.verify'&&!features.includes(deliveryVerifyDecoupledFeature))||
+    (planMethods.has(method)&&!features.includes(milestonesOwnershipFeature)))
+    throw Object.assign(Error('当前调度服务不支持此操作，请关闭旧服务并升级后重试'),{code:'AO_PROTOCOL_VERSION'})
   const tracked=isLongOperation(method)&&params?.operationContract===1
-  if((tracked||method==='operation.status')&&!features.includes('operations.long-v1'))
+  if(tracked&&!features.includes('operations.long-v1'))
     throw Object.assign(Error('当前项目服务不支持长操作回执，请关闭旧服务并更新后继续'),{code:'AO_PROTOCOL_VERSION'})
   const remaining=Math.ceil(timeoutMs-(performance.now()-started))
   if(remaining<=0)throw timeoutError()

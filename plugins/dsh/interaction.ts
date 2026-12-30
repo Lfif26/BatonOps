@@ -38,7 +38,8 @@ type Choice = {
   id:string; question:string; detail?:string; options?:{label:string; description?:string}[]; multiSelect?:boolean
   intent?:{kind:string; approve?:string; reject?:string; always?:string; callId?:string}
 }
-type Pending = {sessionId:string; callId?:string; questionId?:string; answer:(value:string)=>void}
+type AnswerAuthorize = (options?: { requireWrite?: boolean }) => void
+type Pending = {sessionId:string; callId?:string; questionId?:string; answer:(value:string, assertAuthorized?:AnswerAuthorize, cancel?:boolean)=>void}
 type Audit = {tool:string; callId?:string; reason?:string; requestId?:string}
 
 export function interactions(ctx: RunContext, reply: (p:Packet)=>void) {
@@ -131,7 +132,7 @@ export function interactions(ctx: RunContext, reply: (p:Packet)=>void) {
       reply({id:p.id,error:{code:-32602,message:'Invalid questions'}})
       return
     }
-    const answers:{id:string;selected:string[];custom?:string}[] = []
+    const answers:{id:string;selected:string[];custom?:string;grantsApproval:boolean}[] = []
     function next(index:number) {
       const q = questions[index], intent = q.intent
       const id = requestId+'/'+index
@@ -139,31 +140,68 @@ export function interactions(ctx: RunContext, reply: (p:Packet)=>void) {
       const labels = (q.options ?? []).map(o=>o.label)
       const question = preview(q.question) ?? 'DSH 请求输入'
       const detail = preview(q.detail)
+      const safeLabel = (label?:string): label is string => !!label && labels.includes(label) && preview(label) === label
       const reject = intent?.reject !== intent?.approve && intent?.reject !== intent?.always ? intent?.reject : undefined
       const complete = visible(preview(q.question)) && visible(detail) && !!intent?.approve && !!intent.reject &&
         labels.includes(intent.approve) && labels.includes(intent.reject) && intent.approve !== intent.reject &&
         (!intent.always || (intent.always !== intent.reject && intent.always !== intent.approve)) &&
         labels.every(label=>visible(preview(label)))
-      const options = labels.filter(label=>preview(label) === label &&
-        (!approval || (label === reject || (complete && !readOnly && [intent.approve,intent.always].includes(label)))))
-      pending.set(id,{sessionId,questionId:params.requestId,answer(value) {
+      // Decouple BatonOps standard approval decisions from SDK-supplied native labels so
+      // colliding labels (e.g. approve="decline", always="cancelled") can never flip meaning.
+      const decisionMap = new Map<string, string>()
+      if (approval) {
+        if (complete && !readOnly && safeLabel(intent?.approve)) decisionMap.set('allowed-once', intent.approve)
+        if (complete && !readOnly && safeLabel(intent?.always) && intent.always !== intent.approve && intent.always !== intent.reject) {
+          decisionMap.set('acceptForSession', intent.always)
+        }
+        if (safeLabel(reject)) decisionMap.set('rejected', reject)
+      }
+      const options = labels.filter(label=>preview(label) === label)
+      const standardOptions = approval ? [...decisionMap.keys(),'cancelled'] : options
+      const rejectOption = approval && decisionMap.has('rejected') ? 'rejected' : undefined
+      const hasStagedGrant = answers.some(a=>a.grantsApproval === true)
+      pending.set(id,{sessionId,questionId:params.requestId,answer(value,assertAuthorized,cancel) {
+        if (cancel === true) { respond({cancelled:true}); return }
         const input=value.trim()
         if (!input) throw new Error('回答不能为空。')
-        if (approval && input === 'cancelled' && !options.includes(input)) { respond({cancelled:true}); return }
-        if (approval && !options.includes(input)) throw new Error('请选择可用的原生审批选项。')
-        const values = !approval && q.multiSelect ? input.split('\n').map(s=>s.trim()) : [input]
-        const selected = values.filter(s=>options.includes(s))
-        const custom = values.filter(s=>!options.includes(s)).join('\n')
-        answers.push({id:q.id,selected,...(custom ? {custom} : {})})
+        if (approval && input === 'cancelled') { respond({cancelled:true}); return }
+        if (approval && !decisionMap.has(input)) {
+          throw new Error(readOnly ? '只读配置仅可拒绝或取消。' : '请核对详情并选择可用的审批决定。')
+        }
+        if (approval) {
+          const grantsApproval = input === 'allowed-once' || input === 'acceptForSession'
+          answers.push({id:q.id,selected:[decisionMap.get(input)!],grantsApproval})
+        } else {
+          const values = q.multiSelect ? input.split('\n').map(s=>s.trim()) : [input]
+          const selected = values.filter(s=>options.includes(s))
+          const custom = values.filter(s=>!options.includes(s)).join('\n')
+          answers.push({id:q.id,selected,...(custom ? {custom} : {}),grantsApproval:false})
+        }
         if (index+1 === questions.length) {
-          try { respond({answers}) } catch (error) { answers.pop(); throw error }
+          try {
+            if (answers.some(a=>a.grantsApproval === true)) {
+              if (!assertAuthorized) throw new Error('无法复核当前写入权限，未发送审批授权，请取消整批提问。')
+              assertAuthorized({requireWrite:true})
+            }
+            const payload = answers.map(({id:qid,selected,custom})=>
+              ({id:qid,selected,...(custom !== undefined ? {custom} : {})}))
+            respond({answers:payload})
+          } catch (error) { answers.pop(); throw error }
         } else next(index+1)
       }})
-      const notes = (q.options ?? []).filter(o=>options.includes(o.label) && o.description)
-        .map(o=>o.label+' · '+preview(o.description))
-      const info = [detail,...notes,approval && !complete && missing,approval && readOnly && '当前为只读配置'].filter(Boolean)
+      const notes = approval
+        ? [...decisionMap].map(([decision,nativeLabel])=>{
+            const opt = (q.options ?? []).find(o=>o.label === nativeLabel)
+            const desc = opt?.description ? ' · '+preview(opt.description) : ''
+            return decision+' → '+nativeLabel+desc
+          })
+        : (q.options ?? []).filter(o=>options.includes(o.label) && o.description)
+            .map(o=>o.label+' · '+preview(o.description))
+      const info = [detail,...notes,approval && !complete && missing,approval && readOnly && '当前为只读配置',
+        !approval && hasStagedGrant && '本批前序提问包含审批授权。若权限已收紧为只读，请点击「取消整批提问」。'].filter(Boolean)
       ctx.emit({type:approval?'approval':'user_input',sessionId,message:question,data:{requestId:id,question,
-        options:approval && !options.includes('cancelled') ? [...options,'cancelled'] : options,
+        options:standardOptions,rejectOption,
+        ...(hasStagedGrant ? {hasStagedApproval:true} : {}),
         preview:info.join('\n'),rpcId,nativeRequestId:params.requestId,questionId:q.id,callId:identifier(intent?.callId),multiSelect:q.multiSelect === true}})
     }
     next(0)
@@ -171,11 +209,12 @@ export function interactions(ctx: RunContext, reply: (p:Packet)=>void) {
   return {ask,observe,close,cancel(cancelId:string) {
     if (!cancelId) return
     for (const [id,item] of pending) if (item.questionId === cancelId) resolved(id,'DSH 已撤销提问')
-  }, async answer(id:string,value:string,assertAuthorized?:()=>void) {
+  }, async answer(id:string,value:string,assertAuthorized?:AnswerAuthorize,cancel=false) {
     const item=pending.get(id)
     if (!item || ctx.signal.aborted) throw new Error('DSH 请求已结束或编号无效。')
     assertAuthorized?.()
-    item.answer(value)
+    if (cancel && !item.questionId) throw new Error('仅可取消 DSH 提问。')
+    item.answer(value,assertAuthorized,cancel)
     resolved(id,'已向 DSH 发送答复')
   }}
 }

@@ -164,3 +164,45 @@ test('逐项一次性许可排除只读与永久授权，批量放行缺少宿�
   assert.equal(batch.batchAllowState().available,false)
   assert.equal(batch.isApprovalRequest({question:'模型自述这是工作区内安全操作',options:['ok','reject']}),false)
 })
+
+test('verifyPending 对 DSH 原生审批在可写与只读态均强制标准决定集合', () => {
+  const makeSnap = (permissionMode, options, rejectOption = 'rejected', kind = 'approval') => ({
+    project: { permissionMode },
+    tasks: [{ id: 't', status: 'running' }],
+    runs: [{
+      id: 'r', taskId: 't', status: 'waiting_user', live: true,
+      profile: { adapter: 'dsh', permissionMode: 'workspace-write' },
+      pendingRequests: [{ requestId: 'q1', kind, nativeRequestId: 'n1', options, rejectOption }],
+    }],
+  })
+  const writable = makeSnap('workspace-write', ['allowed-once', 'acceptForSession', 'rejected', 'cancelled'])
+  for (const ok of ['allowed-once', 'acceptForSession', 'rejected', 'cancelled']) {
+    verifyPending(writable, { id: 'r', requestId: 'q1', value: ok })
+  }
+  for (const bad of ['decline', 'accept', 'Grant once', 'Keep application closed', 'unknown']) {
+    assert.throws(() => verifyPending(writable, { id: 'r', requestId: 'q1', value: bad }))
+  }
+  const readOnly = makeSnap('read-only', ['allowed-once', 'acceptForSession', 'rejected', 'cancelled'])
+  for (const ok of ['rejected', 'cancelled']) {
+    verifyPending(readOnly, { id: 'r', requestId: 'q1', value: ok })
+  }
+  for (const bad of ['allowed-once', 'acceptForSession', 'accept', 'decline', 'Grant once', 'unknown']) {
+    assert.throws(() => verifyPending(readOnly, { id: 'r', requestId: 'q1', value: bad }))
+  }
+  const ambiguousRo = makeSnap('read-only', ['cancelled'], undefined)
+  verifyPending(ambiguousRo, { id: 'r', requestId: 'q1', value: 'cancelled' })
+  assert.throws(() => verifyPending(ambiguousRo, { id: 'r', requestId: 'q1', value: 'rejected' }))
+  const userInputRo = makeSnap('read-only', ['opt-a', 'opt-b'], undefined, 'user_input')
+  verifyPending(userInputRo, { id: 'r', requestId: 'q1', value: 'opt-a' })
+  const cancel = {id:'r',requestId:'q1',cancel:true}
+  verifyPending(userInputRo,cancel)
+  verifyPending(readOnly,cancel)
+  assert.throws(()=>verifyPending(userInputRo,{...cancel,cancel:'true'}))
+  const req = userInputRo.runs[0].pendingRequests[0]
+  delete req.nativeRequestId
+  assert.throws(()=>verifyPending(userInputRo,cancel))
+  req.hasStagedApproval = true
+  verifyPending(userInputRo,cancel)
+  userInputRo.runs[0].profile.adapter = 'acp'
+  assert.throws(()=>verifyPending(userInputRo,cancel))
+})

@@ -1,12 +1,13 @@
+import { MANAGED_COPY_PATH, guardedPlan, adoptMilestonePlan, initMilestonePlan, updateMilestoneBatch, type MilestoneChange } from './milestone-ownership.ts'
 import path from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { gitAsync } from './git-async.ts'
-import { repositoryVerificationFeature } from './transport.mjs'
+import { repositoryVerificationFeature, deliveryMergeGateFeature, deliveryVerifyDecoupledFeature, milestonesOwnershipFeature } from './transport.mjs'
 import { createPublishOrchestrator, isProjectPublicationTask, MergedTreeVerificationRequired, PublicationPolicyRefused, type PublishRequest, type MergedTreeObservation } from './publish-orchestrator.ts'
 import type { PublishOperation } from './publish-journal.ts'
 import type { DatabaseSync } from 'node:sqlite'
@@ -20,12 +21,13 @@ import { checkoutAsync, CheckoutError, review, reviewAsync, git } from './git.ts
 import { loadMilestones, MILESTONE_PLAN_PATH } from './milestones.ts'
 import { Registry } from './registry.ts'
 import { listModules, saveModule } from './modules.ts'
-import { listDocuments, readDocument } from './documents.ts'
+import { listDocuments, readDocument, normaliseDocumentPath, MAX_DOCUMENT_BYTES } from './documents.ts'
 import { documentSettings, documentLinks, documentJobs, documentRequestId, queueDocumentJob, deliverDocumentJob, saveDocumentSettings } from './document-jobs.ts'
 import { publicProfile, saveExecutionProfile, portableProfile, standaloneProfile } from './profile-settings.ts'
 import { globalPresetState, saveGlobalPreset } from './global-presets.ts'
-import { runtimePolicy, saveRuntimePolicy, quotaWarning, validateDeliveryMode } from './runtime-policy.ts'
-import { publicationPathsRequireReview, publicationReviewRequired, resolveEffectiveDeliveryPolicy } from './delivery-policy.ts'
+import { mergeGate, saveMergeGate, runtimePolicy, saveRuntimePolicy, quotaWarning, validateDeliveryMode } from './runtime-policy.ts'
+import { listVerificationReceipts } from './verification-runner.ts'
+import { evaluateFastModeGate, publicationPathsRequireReview, publicationReviewRequired, resolveEffectiveDeliveryPolicy } from './delivery-policy.ts'
 import { WatchdogMonitor } from './watchdog.ts'
 import { roleState, saveRole, saveRules, effectiveRole, recommendProfile } from './roles.ts'
 import { migrateTaskFields, taskDetails, saveTaskPlan, readTaskWorkflow } from './task-management.ts'
@@ -41,18 +43,19 @@ import { readWorktreeInventory } from './worktree-inventory.ts'
 import { WorkflowRunner } from './workflow-runner.ts'
 import { captureWorkflowBase, captureWorkflowBaseAsync, integrateWorkflowChild } from './workflow-git.ts'
 import { acceptancePlan,requestAcceptanceAsync,forkOrigin,requireAcceptedOrigins,supersedeRole } from './acceptance-plan.ts'
-import { registerRoleReview,roleReviewPrompt,finishRoleReview,roleReviewState,latestRoleReviews,assertRoleReviews,roleReviewForChild,isGitOid,roleReviewRevisionMismatchMessage,sanitizeReviewResult,type RoleReviewPromptInput,type ReviewSession } from './assurance.ts'
+import { registerRoleReview,roleReviewPrompt,finishRoleReview,roleReviewState,latestRoleReviews,assertRoleReviews,roleReviewForChild,isGitOid,roleReviewRevisionMismatchMessage,
+  sanitizeReviewResultForStorage,decodeReviewResult,reviewResultHash,type RoleReviewPromptInput,type ReviewSession } from './assurance.ts'
 import { repairLimitState,repairReviewGate,recordRepairOverride,reviewRevisionAsync } from './repair-limits.ts'
-import { buildProjectBrief, buildWorkerPrompt, relatedTaskBriefs } from './project-brief.ts'
+import { buildProjectBrief, buildWorkerPrompt, relatedTaskBriefs, milestoneBrief } from './project-brief.ts'
 import { executionDirectory, resolveExecutionWorkdir, resolveRecordedExecutionWorkdir } from './execution-workdir.ts'
-import { assertSharedReadonlyBaseline, checkSharedReadonly, isSharedReadonly, requestedIsolation,
+import { adapterAllowsSharedReadonly, assertSharedReadonlyBaseline, checkSharedReadonly, isSharedReadonly, requestedIsolation,
   reviewRun, reviewSharedReadonly } from './isolation-policy.ts'
 import { autoQualityReviewAsync } from './quality-auto.ts'
-import { qualityEvidencePrompt, runRecordedQualityPreflight, type QualityPreflightResult } from './quality-preflight.ts'
+import { collectTrustedVerificationEvidence, qualityEvidencePrompt, runRecordedQualityPreflight, type QualityPreflightResult } from './quality-preflight.ts'
 import { COST_BUDGET_ENFORCEMENT,CostBudgetLedger,costDayKey,type CostBudgetCheck,type CostBudgetReport,type CostMeasurement } from './cost-budget.ts'
 import type { AdapterEvent, Controls, LongOperationMethod, LongOperationStatus, Profile } from './contracts.ts'
 import { createTelemetryCoalescer } from './telemetry-coalescer.ts'
-import { buildSnapshotSummary, buildSnapshotDelta, snapshotCursor, buildTaskDetail, redactUrlUserinfo,
+import { buildSnapshotSummary, snapshotWireViews, deltaFromWireView, snapshotCursor, buildTaskDetail, decodeStoredText, redactUrlUserinfo,
   type EventPageOptions, type SnapshotCursor, type SnapshotSummary, type SnapshotSummaryOptions } from './snapshot-summary.ts'
 
 const reviewSessionAdapters = new Set(['codex','opencodex'])
@@ -69,12 +72,13 @@ type Live = {taskId:string, runId:string, supervisorLifecycleId:string|null, man
 const readOnlyRequests = new Set([
   'ping','snapshot','snapshot.summary','snapshot.delta','snapshot.taskDetail','snapshot.events','architecture.business','telemetry.stats','milestones.state','watchdog.state','advisor.state','worktree.inventory','worktree.cleanup.plan',
   'task.handoffPreview','workflow.view','run.history','events','events.wait',
-  'docs.list','docs.read','profiles.state','presets.state','routing.recommend',
+  'docs.list','docs.read','milestones.brief','profiles.state','presets.state','routing.recommend',
   'supervisor.state','supervisor.open','supervisor.wake.state','cost.budget.state','task.details','publication.inspect'
 ])
 const snapshotEventWindow=500
 const snapshotWireLimit=1024*1024-256 // Leave room for request/reply framing.
-const featureNames=['snapshot.narrow','architecture.business','shutdown.drain-v2','operations.long-v1',repositoryVerificationFeature]
+const featureNames=['snapshot.narrow','architecture.business','shutdown.drain-v2','operations.long-v1',repositoryVerificationFeature,
+  deliveryMergeGateFeature,deliveryVerifyDecoupledFeature,milestonesOwnershipFeature]
 type LongOperationRecord = LongOperationStatus & {method:LongOperationMethod;taskId:string;fingerprint:string}
 type LongOperationFlight = {record:LongOperationRecord;promise:Promise<any>;expires:number}
 class UnboundPublishDeliveryRefusal extends Error {}
@@ -93,7 +97,7 @@ const publishGitEnv:NodeJS.ProcessEnv={...Object.fromEntries([
 type PublicationPaths=Readonly<{base:string; sourceTree:string; expectedTargetHead:string; protectedChanges:boolean; targetSourceProtectedChanges:boolean; mergedTree?:string; equivalentDelivery?:true}>
 type PublicationDelta=Readonly<{raw:string; protectedChanges:boolean; onlyProtected:boolean}>
 type PublicationDeltaCache=Map<string,PublicationDelta>
-type PublishContext={request:PublishRequest; paths:PublicationPaths; deltas?:PublicationDeltaCache; planKey:string; policyKey:string; initialPolicyKey:string; auditKey:string|null; evidenceKey?:string|null; kind:string; sourceTaskId:string|null; authorize?:()=>void}
+type PublishContext={approval?:string; request:PublishRequest; paths:PublicationPaths; deltas?:PublicationDeltaCache; planKey:string; policyKey:string; initialPolicyKey:string; auditKey:string|null; evidenceKey?:string|null; kind:string; sourceTaskId:string|null; authorize?:()=>void}
 const finalTasks = new Set(['done','cancelled','changes_requested','superseded'])
 export class Core {
   store: Store
@@ -155,7 +159,7 @@ export class Core {
     this.loadCostCoverage()
     const store=this.store
     this.supervisor=new SupervisorControl({
-      store,snapshot:()=>this.snapshot(),create:spec=>this.create(spec,true),
+      store,snapshot:()=>({...this.snapshot(),currentAcceptances:store.currentAcceptances()}),create:spec=>this.create(spec,true),
       dispatch:(id,profile)=>this.dispatch(id,profile,undefined,undefined,true),
       cancel:(id,runId)=>this.cancel(id,false,runId),
       resume:(id,text,run)=>this.resume(id,text,run),
@@ -492,8 +496,21 @@ export class Core {
         ORDER BY e.seq DESC LIMIT 1`).get()
     if(!row)return null
     const {historicalOnly,...change}=row
+    if(typeof change.decision==='string') change.decision=decodeStoredText(change.decision)
+    if(typeof change.roleId==='string') change.roleId=decodeStoredText(change.roleId)
     return change.type==='task.accepted'&&(historicalOnly===1||historicalOnly==='true')
       ?{...change,historicalOnly:true}:change
+  }
+  private snapshotSupervisorMeta() {
+    const binding=this.store.get('supervisor')
+    const base=binding&&typeof binding==='object'&&!Array.isArray(binding)
+      ? binding
+      : (typeof binding==='string'&&binding ? {threadId:binding} : {})
+    return {
+      ...base,
+      lastExternalSupervisor:this.supervisor.lastExternalSupervisor(),
+      concurrentNotice:this.supervisor.concurrentNotice(),
+    }
   }
   private snapshotView(events?:ReturnType<Store['recent']>) {
     const s=this.store
@@ -511,7 +528,8 @@ export class Core {
       defaultProfileId:this.defaultProfileId(),permissionMode:s.get('permissionMode','workspace-write'),concurrency:s.get('concurrency',2),pendingDrain:this.pendingDrain(),
       supervisorWake:this.supervisorWake.status(),
       drainDeadline:this.drainDeadline,drainTimedOut:this.draining&&this.drainDeadline!==null&&Date.now()>=this.drainDeadline,policy},
-      tasks,milestones:loadMilestones(s.root,tasks),
+      supervisor:this.snapshotSupervisorMeta(),
+      tasks,milestones:this.snapshotMilestoneView(tasks),
       lastAcceptance:this.snapshotLastAcceptance(),
       runs:runs.map(r=>this.snapshotRun(r)),events:events??s.recent(),profiles:s.profiles(),plugins:this.registry.list(this.enabled()),
       modules:listModules(s).map(m=>{
@@ -558,23 +576,118 @@ export class Core {
     }
     return value
   }
+  private planPath(relative:string) {
+    const root=this.store.root
+    const plans=[MILESTONE_PLAN_PATH,MANAGED_COPY_PATH]
+    const match=(name:string)=>plans.find(plan=>plan.toLowerCase()===name.toLowerCase())
+    const direct=match(relative)
+    if(direct) return direct
+    // Windows 短文件名等别名也不能绕过计划守卫。
+    let real:string
+    try {real=realpathSync.native(path.join(root,relative))}
+    catch {throw Error('文档不存在、已变化或路径越出项目目录')}
+    if(match(path.relative(realpathSync.native(root),real).split(path.sep).join('/')))
+      throw Error('不能通过别名预览计划')
+  }
+  private projectDocument(input:string) {
+    const relative=normaliseDocumentPath(input)
+    const plan=this.planPath(relative)
+    const {root}=this.store
+    if(!plan) return readDocument(root,relative)
+    const {ownership}=this.store.milestoneState()
+    const scope=ownership?.adoption
+    const partial=scope?.mode==='managed_sections'||(scope?.mode==='readonly_display'&&scope.ids!==undefined)
+    const checked=!partial&&ownership?.path===plan?guardedPlan(root,ownership,true):undefined
+    // 只返回同一次身份和摘要核验过的字节。历史和差异可能含未获准的原文。
+    if(!checked?.plan||checked.document===undefined) throw Error('未获准预览完整计划，请查看里程碑归属与授权范围')
+    const bytes=Buffer.from(checked.document)
+    const updatedAt=checked.plan.updatedAt
+    const tracked=git(root,['ls-files','--',plan])===plan
+    return {path:plan,text:bytes.subarray(0,MAX_DOCUMENT_BYTES).toString('utf8'),updatedAt,modifiedAt:updatedAt,
+      diff:'',diffKind:'none',diffTruncated:false,history:[],commit:null,tracked,size:bytes.length,
+      truncated:bytes.length>MAX_DOCUMENT_BYTES,maxBytes:MAX_DOCUMENT_BYTES}
+  }
+  private writeMilestones(method:string,p:any,authorize?:()=>void) {
+    const s=this.store
+    return s.transaction(()=>{
+      authorize?.()
+      if(s.get('permissionMode','workspace-write')!=='workspace-write'||s.get('readOnly')||p.readOnly||
+        (p.permissionMode!==undefined&&p.permissionMode!=='workspace-write')) throw Error('只读模式禁止维护计划')
+      const {ownership,pending}=s.milestoneState()
+      if(method==='milestones.pending'||method==='milestones.discard') {
+        const revision=ownership?.revision??0
+        // 旧队列仍接受原回执，新建或追加意图时由 Store 分配独立 UUID。
+        const queueId=pending?(pending.queueId??createHash('sha256').update(JSON.stringify(pending)).digest('hex')):null
+        if(method==='milestones.pending') return {revision,queueId,pending:pending?.changes.length??0}
+        if(!ownership||!pending||p.expectedRevision!==revision||p.queueId!==queueId)
+          throw Error('待写队列或计划版本已变化，请重新查询 milestones pending')
+        // 只撤销数据库意图，不刷新旧身份或摘要，不访问工作树。
+        s.saveMilestones({...ownership,revision:revision+1})
+        return {revision:revision+1,discarded:pending.changes.length,pending:0}
+      }
+      // 仅登记展示或引用授权时不改工作树，无需冻结待验收版本。
+      const registration=method==='milestones.adopt'&&(p.mode==='readonly_display'||p.mode==='reference_only')
+      const frozen=this.draining||this.publishPending.size>0||s.get('frozen')||(!registration&&(
+        s.db.prepare("SELECT 1 FROM tasks WHERE status='review' AND kind='worker' LIMIT 1").get()||
+        s.db.prepare("SELECT 1 FROM publish_operations WHERE stage IN ('prepared','git_committed','sql_recorded','needs_manual_verification') LIMIT 1").get()))
+      if(p.expectedRevision!==undefined&&p.expectedRevision!==(ownership?.revision??0)) throw Error('计划版本已变化')
+      if(method==='milestones.init'||method==='milestones.adopt') {
+        if(pending||frozen) throw Error('冻结或有待补写事项，暂不能变更归属')
+        if(method==='milestones.init'&&ownership) throw Error('已有计划归属')
+        const record=method==='milestones.init'?initMilestonePlan(s.root,p.version,p.stages)
+          :adoptMilestonePlan(s.root,{mode:p.mode,ids:p.ids})
+        record.revision=(ownership?.revision??0)+1
+        s.saveMilestones(record)
+        return {revision:record.revision,ownership:{status:record.adoption?.mode??'managed'}}
+      }
+      if(!ownership||pending&&pending.revision!==ownership.revision) throw Error('计划归属或版本不匹配')
+      const changes=pending?.changes.slice()??[]
+      if(method==='milestones.update') {
+        const {id,title,status,evidence,remaining,current}=p
+        const change:MilestoneChange={id,title,status,evidence,remaining,current,taskIds:p.taskIds===undefined?p.tasks:p.taskIds}
+        if(JSON.stringify(changes.at(-1))!==JSON.stringify(change)) changes.push(change)
+      }
+      if(!changes.length) return {revision:ownership.revision,deferred:false,pending:0}
+      const record=updateMilestoneBatch(s.root,ownership,changes,ownership.revision,!!frozen)
+      if(!frozen||changes.length!==pending?.changes.length) s.saveMilestones(record,frozen?changes:[])
+      return frozen?{revision:record.revision,deferred:true,pending:changes.length,message:'计划已暂存，冻结解除后请执行 ao milestones flush'}
+        :{revision:record.revision,deferred:false,pending:0}
+    })
+  }
   private snapshotMilestoneView(tasks:any[]) {
     const root=this.store.root
     const stamp=(file:string)=>{
       try {
-        const part=lstatSync(path.join(root,file),{throwIfNoEntry:false})
-        return part&&[part.mtimeMs,part.ctimeMs,part.size,part.ino]
+        const part=lstatSync(path.join(root,file),{bigint:true,throwIfNoEntry:false})
+        return part&&[part.dev,part.ino,part.nlink,part.size,part.birthtimeNs,part.mtimeNs,part.ctimeNs].join('/')
       } catch {return null}
     }
-    const key=JSON.stringify([stamp('docs'),stamp(MILESTONE_PLAN_PATH),stamp(MILESTONE_EVIDENCE_PATH),
+    const {ownership}=this.store.milestoneState()
+    const evidence=stamp(MILESTONE_EVIDENCE_PATH)
+    let targetBranch=this.store.get('targetBranch')
+    if(!targetBranch&&evidence&&ownership) {
+      try {targetBranch=git(root,['symbolic-ref','--short','HEAD'])}
+      catch {targetBranch=undefined}
+    }
+    const plan=ownership?.path===MANAGED_COPY_PATH?MANAGED_COPY_PATH:MILESTONE_PLAN_PATH
+    // 常规仓库同时跟踪 loose / packed ref。链接工作树交由核验层解析 commondir，
+    // 每次按目标提交查缓存，避免沿用上个目标的核验结果。
+    const refs=evidence&&typeof targetBranch==='string'&&/^[\w.-]+(?:\/[\w.-]+)*$/.test(targetBranch)&&
+      !targetBranch.includes('..')&&stamp('.git/refs')&&!stamp('.git/commondir')
+      ? [stamp('.git/refs/heads/'+targetBranch),stamp('.git/packed-refs')] : null
+    const key=JSON.stringify([root,ownership,targetBranch,refs,stamp('docs'),stamp(plan),evidence,
       tasks.map(t=>[t.id,t.title,t.status,t.revision])])
-    // Keep the proof-bound statuses fresh even if the target branch changes outside AO.
-    // The normal hot path avoids Markdown/manifest rereads and synchronous Git verification.
     const now=Date.now()
-    if(this.snapshotMilestones?.key===key && now<this.snapshotMilestones.expires) return this.snapshotMilestones.value
-    const value=loadMilestones(root,tasks)
+    if((!evidence||refs)&&this.snapshotMilestones?.key===key && now<this.snapshotMilestones.expires)
+      return this.publicMilestones(this.snapshotMilestones.value,ownership?.revision)
+    const value=loadMilestones(root,tasks,{ownership,enforceOwnership:true,targetBranch})
     this.snapshotMilestones={key,value,expires:Date.now()+5000}
-    return value
+    return this.publicMilestones(value,ownership?.revision)
+  }
+  private publicMilestones(value:ReturnType<typeof loadMilestones>,revision?:number) {
+    const ownership=value.ownership!
+    return ['managed','managed_sections','readonly_display','copy_to_managed'].includes(ownership.status)
+      ? {...value,revision} : {ownership}
   }
   private snapshotProjection(options:SnapshotSummaryOptions,cursor?:SnapshotCursor|null) {
     const s=this.store,{highWaterSeq,earliestAvailableSeq}=s.eventBounds()
@@ -598,6 +711,7 @@ export class Core {
       (SELECT json_extract(e.data,'$.model') FROM events e WHERE e.type='session' AND e.runId=r.id
         AND json_type(e.data,'$.model')='text' ORDER BY e.seq DESC LIMIT 1) AS reportedModel
       FROM runs r WHERE r.rowid IN (SELECT MAX(rowid) FROM runs GROUP BY taskId)
+        OR r.status IN ('starting','running','waiting_user','waiting_input','stopping','queued','waiting')
         OR r.id IN (SELECT value FROM json_each(?)) ORDER BY r.rowid DESC`).all(JSON.stringify([...this.live.keys()]))
     this.snapshotBodyViews(taskRows,runRows,options.previewLimit)
     const runCounts=s.db.prepare('SELECT taskId,count(*) AS count FROM runs GROUP BY taskId').all()
@@ -625,7 +739,8 @@ export class Core {
       group.push(item);team.set(key,group)
     }
     const runs=runRows.map(({resultSize:_result,errorSize:_error, ...r})=>this.snapshotRun({
-      ...r,id:String(r.id),profile:JSON.parse(String(r.profile)),nativeTeamTasks:team.get(String(r.id))??[]
+      ...r,id:String(r.id),profile:JSON.parse(String(r.profile)),nativeTeamTasks:team.get(String(r.id))??[],
+      reportedModel:typeof r.reportedModel==='string'?decodeStoredText(r.reportedModel):r.reportedModel
     }))
     // This is the authoritative inbox, independent of the tail/delta window.
     const pendingRequests=s.db.prepare(`SELECT q.runId,r.taskId,q.data FROM requests q JOIN runs r ON r.id=q.runId
@@ -642,6 +757,7 @@ export class Core {
         defaultProfileId:this.defaultProfileId(),permissionMode:s.get('permissionMode','workspace-write'),concurrency:s.get('concurrency',2),
         pendingDrain:this.pendingDrain(),supervisorWake:this.supervisorWake.status(),
         drainDeadline:this.drainDeadline,drainTimedOut:this.draining&&this.drainDeadline!==null&&Date.now()>=this.drainDeadline,policy},
+      supervisor:this.snapshotSupervisorMeta(),
       tasks,runs,pendingRequests,counts:{tasks:tasks.length,runs:runCounts.reduce((n,r)=>n+Number(r.count),0),pendingRequests:pendingRequests.length},
       milestones:this.snapshotMilestoneView(tasks),
       lastAcceptance:this.snapshotLastAcceptance(),
@@ -660,53 +776,52 @@ export class Core {
       tasks:summary.tasks.map(task=>({...task,...this.snapshotClipBody(this.snapshotBodies.tasks.get(task.id),limit)})),
       runs:summary.runs.map(run=>({...run,...this.snapshotClipBody(this.snapshotBodies.runs.get(run.id),limit)}))}
   }
+  private *snapshotWire(input:Parameters<typeof buildSnapshotSummary>[0],options:SnapshotSummaryOptions) {
+    const base=this.snapshotWithPreviews(buildSnapshotSummary(input,options),options.previewLimit)
+    for(const summary of snapshotWireViews(base)) {
+      if(Buffer.byteLength(JSON.stringify(summary))>snapshotWireLimit) continue
+      const cursor=snapshotCursor(summary)!
+      const reply={...summary,earliestAvailableSeq:input.earliestAvailableSeq,cursor}
+      if(Buffer.byteLength(JSON.stringify(reply))<=snapshotWireLimit) yield {summary,cursor,reply}
+    }
+  }
   private snapshotSummary(options:SnapshotSummaryOptions) {
     return this.store.readTransaction(()=>{
       const {input}=this.snapshotProjection(options)
-      for(const current of [options,{...options,recentEventLimit:0}]) {
-        const summary=this.snapshotWithPreviews(buildSnapshotSummary(input,current),current.previewLimit)
-        const reply={...summary,earliestAvailableSeq:input.earliestAvailableSeq,cursor:snapshotCursor(summary)}
-        if(Buffer.byteLength(JSON.stringify(reply))<=snapshotWireLimit) return reply
-      }
+      for(const {reply} of this.snapshotWire(input,options)) return reply
       throw Error('摘要工单或待处理请求过多，无法生成安全大小的快照')
     })
   }
   private snapshotDelta(options:SnapshotSummaryOptions & {cursor?:SnapshotCursor|null}) {
     return this.store.readTransaction(()=>{
       const {input,tail,bounded}=this.snapshotProjection(options,options.cursor)
-      const base=buildSnapshotSummary({...input,events:tail},options)
-      const limit=this.snapshotPreviewLimit(options.previewLimit)
-      const summary=this.snapshotWithPreviews(base,limit),nextCursor=snapshotCursor(summary)!
+      const {earliestAvailableSeq,highWaterSeq,epoch}=input
       const fits=(value:unknown)=>Buffer.byteLength(JSON.stringify(value))<=snapshotWireLimit
-      const full=(reason:string)=>{
-        const reply={mode:'full_rebuild',reason,epoch:summary.epoch,highWaterSeq:summary.highWaterSeq,
-          summary,nextCursor,earliestAvailableSeq:input.earliestAvailableSeq}
-        if(fits(reply)) return reply
-        // The inbox still contains all live interactions; only the recent event preview
-        // is discarded. Older events remain available through paged detail/events.
-        const compact={...summary,recentEvents:[]}
-        const reduced={...reply,reason:'event_window_bounded',summary:compact,nextCursor:snapshotCursor(compact)}
-        if(fits(reduced)) return reduced
-        throw Error('摘要工单或待处理请求过多，无法生成安全大小的快照')
+      let reason=bounded?'event_window_bounded':undefined
+      let pending: (Extract<ReturnType<typeof deltaFromWireView>,{mode:'delta'}> &
+        {nextCursor:SnapshotCursor,earliestAvailableSeq:number}) | undefined
+      for(const {summary,cursor:nextCursor} of this.snapshotWire({...input,events:tail},options)) {
+        const full=(reason:string)=>({mode:'full_rebuild',reason,epoch,highWaterSeq,summary,nextCursor,earliestAvailableSeq})
+        if(!reason) {
+          const delta=deltaFromWireView(summary,input.events,earliestAvailableSeq,
+            this.snapshotPreviewLimit(options.previewLimit),options.cursor)
+          if(delta.mode==='full_rebuild') reason=delta.reason
+          else {
+            const reply={...delta,earliestAvailableSeq,nextCursor}
+            if(delta.unchanged && fits(reply)) return reply
+            if(!pending && fits(reply)) pending=reply
+            // A larger rebuild envelope may have required a smaller view. Check
+            // for its unchanged cursor before sending a spurious expansion.
+            if(!fits(full('event_window_bounded'))) continue
+            if(pending) return pending
+            return full('event_window_bounded')
+          }
+        }
+        const rebuild=full(reason)
+        if(fits(rebuild)) return rebuild
       }
-      if(bounded) return full('event_window_bounded')
-      const cursor=options.cursor
-      const withoutBodies=snapshotCursor(base)!
-      // Builder still owns ordering/rebuild decisions. Compare actual wire-row fingerprints
-      // before adapting the cursor to the no-long-body rows it sees.
-      const normalize=(prior:SnapshotCursor['taskFingerprints'],actual:SnapshotCursor['taskFingerprints'],
-        projected:SnapshotCursor['taskFingerprints'])=>prior&&Object.fromEntries(Object.entries(prior).map(([key,digest])=>
-          [key,Object.hasOwn(actual!,key)&&actual![key]===digest?projected![key]:'']))
-      const projectedCursor=cursor&&{...cursor,
-        taskFingerprints:normalize(cursor.taskFingerprints,nextCursor.taskFingerprints,withoutBodies.taskFingerprints),
-        runFingerprints:normalize(cursor.runFingerprints,nextCursor.runFingerprints,withoutBodies.runFingerprints)}
-      const delta=buildSnapshotDelta(input,projectedCursor,options)
-      if(delta.mode==='full_rebuild') return full(delta.reason)
-      const changed=delta.unchanged?delta:{...delta,
-        changedTasks:delta.changedTasks.map(task=>({...task,...this.snapshotClipBody(this.snapshotBodies.tasks.get(task.id),limit)})),
-        changedRuns:delta.changedRuns.map(run=>({...run,...this.snapshotClipBody(this.snapshotBodies.runs.get(run.id),limit)}))}
-      const reply={...changed,earliestAvailableSeq:input.earliestAvailableSeq,nextCursor:delta.unchanged?cursor:nextCursor}
-      return fits(reply)?reply:full('event_window_bounded')
+      if(pending) return pending
+      throw Error('摘要工单或待处理请求过多，无法生成安全大小的快照')
     })
   }
   private snapshotEventOptions({beforeSeq,afterSeq,limit,taskId,runId}:EventPageOptions):EventPageOptions {
@@ -816,7 +931,7 @@ export class Core {
     const key=JSON.stringify([head,config,evidence,acceptedSeq,tasks])
     const cached=this.architectureRead
     if(cached?.key===key&&(cached.expires===Infinity||!force&&Date.now()<cached.expires)) return cached.promise
-    const accepted=s.db.prepare("SELECT taskId,runId,data FROM events WHERE type='task.accepted' ORDER BY seq").all()
+    const accepted=s.db.prepare("SELECT taskId,runId,data,(SELECT id FROM runs WHERE taskId=e.taskId ORDER BY rowid DESC LIMIT 1) AS currentRunId FROM events e WHERE type='task.accepted' ORDER BY seq").all()
     // The existing service synchronously inspects files and Git paths before/after
     // async Git calls. Isolate that work from IPC and never open the live DB here.
     const env:NodeJS.ProcessEnv={...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0'}
@@ -891,7 +1006,14 @@ export class Core {
       case 'snapshot.events': return s.eventPage(this.snapshotEventOptions(p))
       case 'architecture.business': return this.snapshotBusinessArchitecture(p.forceRefresh===true)
       case 'telemetry.stats': return this.telemetry.stats()
-      case 'milestones.state': return loadMilestones(s.root,s.tasks())
+      case 'milestones.state': return this.snapshotMilestoneView(s.tasks())
+      case 'milestones.brief': return milestoneBrief(s.root,s.milestoneState().ownership)
+      case 'milestones.init':
+      case 'milestones.pending':
+      case 'milestones.discard':
+      case 'milestones.adopt':
+      case 'milestones.update':
+      case 'milestones.flush': return this.writeMilestones(method,p,authorize)
       case 'watchdog.state': return {...this.localWatchdog.state(p),monitor:this.localWatchdog.status()}
       case 'advisor.state': return advisorState(s,p)
       case 'advisor.create': return createAdvisorConsultation(s,p)
@@ -1067,7 +1189,7 @@ export class Core {
         return result
       }
       case 'docs.list': return {files:await listDocuments(s.root),links:documentLinks(s),jobs:documentJobs(s),settings:documentSettings(s)}
-      case 'docs.read': return readDocument(s.root,nonempty(p.path,'项目文档'))
+      case 'docs.read': return this.projectDocument(nonempty(p.path,'项目文档'))
       case 'docs.settings': return saveDocumentSettings(s,p)
       case 'docs.request': {
         if(this.draining) throw Error('调度正在收尾')
@@ -1189,8 +1311,22 @@ export class Core {
         return this.registry.list(this.enabled())
       }
       case 'task.create': return this.create(p)
+      case 'task.mergeGate': return s.transaction(()=>{
+        authorize?.()
+        const task=s.task(nonempty(p.id,'工单 ID'))
+        const gate=p.manualAcceptance===undefined&&p.mergeHold===undefined&&p.reason===undefined
+          ?mergeGate(s,task.id):saveMergeGate(s,task.id,p)
+        const operation=s.db.prepare('SELECT operationId,stage,runId,targetBranch FROM publish_operations WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(task.id)
+        const proof=operation?this.publisher.inspectOperation(String(operation.operationId))?.gitProof:null
+        const manual=operation?.stage==='needs_manual_verification'
+        const publishInFlight=!!operation&&!manual&&!['cleaned','failed_before_git'].includes(String(operation.stage))
+        const mergeStatus=manual?'needs_manual_verification':publishInFlight?'verifying_publish':proof?'published':'unconfirmed'
+        return {...gate,status:task.status,publishInFlight,mergeStatus,operation:operation?{...operation,oldRef:proof?.oldRef,newRef:proof?.newRef}:null,
+          result:manual?'发布结果需人工核对，请检查操作回执，勿重复合入':publishInFlight?'正在核对合入结果':
+            proof?'已有合入回执，请核对版本':task.status==='done'?'已验收，请核对已有回执':'尚未确认合入'}
+      })
       case 'task.edit': return this.edit(p)
-      case 'task.details': {const task=s.task(nonempty(p.id,'工单 ID'));return {...task,...taskDetails(s,task)}}
+      case 'task.details': {const task=s.task(nonempty(p.id,'工单 ID'));return {...task,...taskDetails(s,task),mergeGate:mergeGate(s,task.id)}}
       case 'task.update': {
         if(!Number.isSafeInteger(p.expectedRevision)) throw Error('请刷新工单后再保存')
         return s.transaction(()=>{
@@ -1221,14 +1357,50 @@ export class Core {
         const worker=this.live.get(p.id)
         if (!worker?.controls.answer) throw new Error('该运行当前无法处理交互')
         const requestId=nonempty(p.requestId,'请求 ID')
-        const value=nonempty(p.value,'答复')
-        if(worker.stopping || !s.db.prepare('SELECT 1 FROM requests WHERE runId=? AND id=?').get(worker.runId,requestId))
-          throw new Error('这条请求已处理或已失效，请刷新看板')
+        if(p.cancel!==undefined && typeof p.cancel!=='boolean') throw Error('取消参数无效')
+        const cancel=p.cancel===true
+        const value=cancel?'':nonempty(p.value,'答复')
+        const pending=s.db.prepare('SELECT data FROM requests WHERE runId=? AND id=?').get(worker.runId,requestId)
+        if(worker.stopping || !pending) throw new Error('这条请求已处理或已失效，请刷新看板')
         if(worker.answering.has(requestId)) throw new Error('这条请求的答复正在发送，请刷新看板')
+        const request=JSON.parse(String(pending.data))
+        const assertAnswerAuthorized=(options?:{requireWrite?:boolean})=>{
+          authorize?.()
+          const requireWrite = options?.requireWrite === true
+          if(cancel && !requireWrite) {
+            if(s.run(worker.runId).profile.adapter!=='dsh' || !request.nativeRequestId)
+              throw Error('仅可取消 DSH 提问。')
+            return
+          }
+          if(!requireWrite && request.kind==='user_input') return
+          const profile:Profile=s.run(worker.runId).profile
+          const isReadOnly=this.withProjectPermissions(profile).permissionMode==='read-only'
+          if(requireWrite) {
+            if(isReadOnly)
+              throw Error('当前有效权限为只读，批量答复包含先前暂存的审批授权，无法发送，请取消本次提问。')
+            return
+          }
+          if(profile.adapter==='dsh' && request.nativeRequestId!==undefined) {
+            const validOptions = Array.isArray(request.options) ? request.options : []
+            if(isReadOnly) {
+              if(value==='cancelled' || (value==='rejected' && request.rejectOption==='rejected' && validOptions.includes('rejected'))) return
+              throw Error('当前有效权限为只读，无法确认这条原生审批答复是否会允许操作。')
+            }
+            if(value==='cancelled' || (['allowed-once','acceptForSession','rejected'].includes(value) && validOptions.includes(value))) return
+            throw Error('请使用标准审批决定（allowed-once / acceptForSession / rejected / cancelled）。')
+          }
+          if(!isReadOnly) return
+          if(!['decline','rejected','cancel','cancelled','deny','拒绝','取消'].includes(value))
+            throw Error('当前有效权限为只读，无法允许此次操作，请拒绝或取消审批。')
+        }
+        assertAnswerAuthorized()
         worker.answering.add(requestId)
         try {
-          authorize?.()
-          await worker.controls.answer(requestId,value,authorize)
+          if(cancel) {
+            // DSH extends the shared answer signature with explicit batch cancellation.
+            const answer:(id:string,value:string,authorize:()=>void,cancel:boolean)=>Promise<void> = worker.controls.answer
+            await answer(requestId,'',assertAnswerAuthorized,true)
+          } else await worker.controls.answer(requestId,value,assertAnswerAuthorized)
           this.telemetry.flush({runId:worker.runId})
           s.transaction(()=>{
             s.db.prepare('DELETE FROM requests WHERE runId=? AND id=?').run(worker.runId,requestId)
@@ -1259,7 +1431,6 @@ export class Core {
         const checked=reviewRun(s.root,r)
         if(checked.revision!==p.revision) throw Error('交付差异已变化，请重新复核')
         s.event('review.recorded',summary,t.id,r.id,{revision:p.revision,passed:p.passed})
-        if(p.passed && runtimePolicy(s).autoMerge && !acceptancePlan(s,t.id)) return this.accept({...p,id:t.id,revision:checked.revision,summary},authorize)
         return {task:t,passed:p.passed}
       }
       case 'task.changes': {
@@ -1301,6 +1472,10 @@ export class Core {
       default: throw new Error('未知操作 '+method)
     }
   }
+  private approval(task:any,run:any,revision:string,head:string) {
+    return createHash('sha256').update(JSON.stringify([task.id,task.revision,run.id,revision,run.target,head,
+      mergeGate(this.store,task.id)])).digest('hex')
+  }
   private reviewTask(p:any,authorize?:()=>void) {
     const s=this.store
     this.assertWorkflowActive()
@@ -1320,10 +1495,15 @@ export class Core {
         shared?{isolationBase:run.isolationBase}:undefined)
       this.assertWorkflowActive(signal)
       authorize?.()
+      const head=!shared&&run.target&&mergeGate(s,task.id).automatic===false
+        ?await this.gitPublication(['show-ref','--verify','--hash','refs/heads/'+run.target]):null
+      this.assertWorkflowActive(signal)
+      authorize?.()
       const current=s.task(task.id)
       if(JSON.stringify([current.revision,current.status,delivery(s.latest(task.id)),forkOrigin(s,task.id)])!==initial)
         throw Error('读取差异期间工单或执行已变化，请刷新后重新查看差异')
-      return {...result,runId:run.id,taskRevision:task.revision}
+      return {...result,runId:run.id,taskRevision:task.revision,...(head?{targetBranch:run.target,targetHead:head,
+        approval:this.approval(task,run,result.revision,head)}:{})}
     })
   }
   private longOperationRecord(requestId:string):LongOperationRecord|undefined {
@@ -1377,7 +1557,7 @@ export class Core {
     const override=body.repairOverride
     const fingerprint=createHash('sha256').update(JSON.stringify({method,taskId,
       expectedRevision:body.expectedRevision,expectedRunId:body.expectedRunId,revision:body.revision,
-      summary:body.summary,mode:body.mode,scopeNote:body.scopeNote,
+      summary:body.summary,approval:body.approval,mode:body.mode,scopeNote:body.scopeNote,
       override:override===undefined?undefined:{acknowledged:override?.acknowledged,revision:override?.revision,note:override?.note}})).digest('hex')
     const key='operation.long.'+requestId, at=Date.now()
     for(const [id,flight] of this.longOperations)
@@ -1492,24 +1672,41 @@ export class Core {
   }
   private create(p:any,internal=false,queueOnly=false) {
     const s=this.store
+    const requestId=p.requestId
+    if(requestId!==undefined) nonempty(requestId,'建单请求 ID')
     const title=nonempty(p.title,'任务标题'), prompt=nonempty(p.prompt,'任务说明'), acceptance=nonempty(p.acceptance,'验收条件')
     const deliveryMode=p.deliveryMode==null?null:validateDeliveryMode(p.deliveryMode)
+    const hasGate=p.manualAcceptance!==undefined||p.mergeHold!==undefined||p.reason!==undefined
+    const {manualAcceptance=false,mergeHold=false}=p
+    // Bind to creation intent, independent of subsequent edits to the live gate.
+    const invalidReason=p.reason!==undefined&&(!mergeHold||typeof p.reason!=='string'||p.reason.length>500)
+    const reason=mergeHold&&!invalidReason?(p.reason?.trim()||'用户要求暂不合入'):''
+    const intent=requestId!==undefined?createHash('sha256').update(JSON.stringify([
+      manualAcceptance,mergeHold,reason,deliveryMode
+    ])).digest('hex'):null
     const recommended=p.profileId?null:this.recommend(p)
     const profileId=p.profileId||recommended?.profileId||this.defaultProfileId(); this.profile(profileId)
     const insert=()=>{
-      if (p.requestId) {
-        const previous=s.db.prepare('SELECT result FROM operations WHERE id=?').get('create:'+p.requestId)
-        if (previous) return s.task(String(previous.result))
+      if (requestId!==undefined) {
+        const previous=s.db.prepare('SELECT result FROM operations WHERE id=?').get('create:'+requestId)
+        if (previous) {
+          const raw=String(previous.result)
+          const receipt=raw.startsWith('{')?JSON.parse(raw):null
+          if (receipt ? receipt.intent!==intent||invalidReason : hasGate||p.deliveryMode!==undefined)
+            throw Error('该请求 ID 已用于不同合入限制的建单，请通过工单合入限制接口（ao merge-gate）更新并读回确认')
+          return s.task(receipt?.taskId??raw)
+        }
       }
       const key=id('T'), deps=this.dependencies(key,p.dependencies??[])
       s.db.prepare('INSERT INTO tasks(id,title,prompt,acceptance,profileId,dependencies,status,priority,updatedAt,kind,sourceTaskId,parentId,deliveryMode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(key,title,prompt,acceptance,profileId,JSON.stringify(deps),deps.some(v=>s.task(v).status!=='done')?'waiting':'queued',Number(p.priority)||0,now(),internal?p.kind??'worker':'worker',internal?p.sourceTaskId??null:null,internal?p.parentId??null:null,deliveryMode)
+      if(hasGate)saveMergeGate(s,key,p)
       s.event('task.created','已创建任务',key,null,{profileId,reason:recommended?.reason||'指定执行配置'})
       if(!internal && !queueOnly && !this.draining && runtimePolicy(s).autoDispatch) {
         s.db.prepare('UPDATE tasks SET requested=1 WHERE id=?').run(key)
         this.schedule()
       }
-      if(p.requestId) s.db.prepare('INSERT INTO operations VALUES(?,?)').run('create:'+p.requestId,key)
+      if(requestId!==undefined) s.db.prepare('INSERT INTO operations VALUES(?,?)').run('create:'+requestId,JSON.stringify({taskId:key,intent}))
       return s.task(key)
     }
     return s.db.isTransaction?insert():s.transaction(insert)
@@ -1668,7 +1865,7 @@ export class Core {
               proof?.decision==='pass' && proof.runId===runId && proof.runId===plan.runId &&
               proof.revision===plan.revision && proof.targetHead===plan.targetHead &&
               this.store.task(proof.childTaskId).status==='done')
-              await this.accept({id:task.id,revision:plan.revision,summary:proof.evidence.join('\n')})
+              await this.autoAccept(task.id,runId)
           }
         } catch(e){this.noteWorkflowFailure(e,pending.id,undefined,signal)}
         this.assertWorkflowActive(signal)
@@ -1711,6 +1908,103 @@ export class Core {
       repairLimit:id?repairLimitState(s,id,proof):null,
       ...(id?roleReviewState(s,id):{latest:{},history:[]})}
   }
+  private automaticReviewRequired() {
+    const s=this.store,policy=runtimePolicy(s)
+    if(!policy.autoQualityReview)return false
+    if(s.get('runtimePolicy',{})?.autoQualityReview===true)return true
+    const review=listModules(s).find(m=>m.id==='review')
+    // A pristine project ships an enabled template with no executing role.
+    // Never borrow the worker profile or bypass an explicit review preference.
+    return !!review?.enabled && (!!review.profileId || review.revision>1 || policy.autoQualityReviewSinceSeq>0)
+  }
+  private async fastAuthorization(t:any,r:any,revision:string) {
+    const store=this.store, [head,tree]=revision.split('/'),base=r.base
+    const identity={projectId:path.resolve(store.root),taskId:t.id,taskRevision:t.revision,runId:r.id}
+    // Every command reserved by the trusted runner for this delivery is mandatory.
+    // Suggestions, worker text and manual verification events are never receipts.
+    const {tests}=await collectTrustedVerificationEvidence({store,identity,cwd:r.cwd,
+      acceptance:t.acceptance,revision:{head,tree,base},requiredCommands:[]})
+    const commands=[...new Set(tests.attempts.map(a=>a.command))]
+    const delta=await this.publicationDelta(base,tree)
+    const raw=delta.raw.split('\0')
+    const stats=(await gitAsync(store.root,['diff-tree','-r','--no-commit-id','--no-renames','--numstat','-z',
+      '--no-ext-diff','--no-textconv','--ignore-submodules=none',base,tree,'--'],{env:publishGitEnv})).stdout.split('\0')
+    const changedFiles=stats.slice(0,-1).map((row,i)=>{
+      const [added,removed,...name]=row.split('\t'),file=name.join('\t')
+      const [old,next]=raw[i*2].slice(1).split(' ')
+      const text=file===raw[i*2+1] && ['000000','100644'].includes(old)&&['000000','100644'].includes(next)
+      return {path:file,status:raw[i*2].slice(-1),kind:text?'text' as const:'unknown' as const,
+        added:Number(added),removed:Number(removed)}
+    })
+    const ref=await this.gitPublication(['symbolic-ref','--no-recurse','-q','HEAD'])
+    const target=await this.gitPublication(['rev-parse','--verify','HEAD'])
+    const clean=!(await this.gitPublication(['--no-optional-locks','status','--porcelain','--untracked-files=no']))
+    const gate=evaluateFastModeGate({identity,policy:r.deliveryPolicy,worker:{kind:t.kind,isolation:r.isolation,
+      independentlyOwned:!!r.branch&&r.cwd!==store.root,writable:r.profile.permissionMode==='workspace-write',
+      derived:!!t.sourceTaskId||!!forkOrigin(store,t.id)},changedFiles,fileCount:(raw.length-1)/2,
+      filesTruncated:stats.at(-1)!=='',tests:{...tests,commands},projectConfirmation:'not_required',
+      git:{mode:'fast',targetCount:1,targetIdentityVerified:ref==='refs/heads/'+r.target,targetWorktreeClean:clean,
+        sourceTree:tree,deliveryTree:tree,expectedTargetHead:base,observedTargetHead:target,mergeBase:base,
+        mergeTree:target===base?'clean':'unknown',mergedTree:tree,protectedChanges:delta.protectedChanges,
+        complexDependencies:!!t.dependencies?.length,supervisorRequested:false,
+        unsettledPublication:!!store.db.prepare("SELECT 1 FROM publish_operations WHERE stage NOT IN ('cleaned','failed_before_git')").get()}})
+    if(!gate.allowFast){
+      store.event('delivery.fast.escalated',gate.supervisorBrief,t.id,r.id,{mode:gate.mode})
+      return null
+    }
+    const seal=JSON.stringify(tests.attempts)
+    return ()=>{
+      const flight=this.publishContext.getStore()
+      if((flight && (flight.request.expectedTargetHead!==base ||
+          (flight.paths.mergedTree && flight.paths.mergedTree!==tree))) ||
+          JSON.stringify(listVerificationReceipts(store.db,identity))!==seal)
+        throw Error('快速交付目标或实测证据已变化')
+    }
+  }
+  private async autoAccept(id:string,runId:string,allowUnplanned=false) {
+    const s=this.store,t=s.task(id),r=s.latest(id),plan=acceptancePlan(s,id)
+    if(this.draining||t.kind!=='worker'||t.status!=='review'||r.id!==runId||r.status!=='succeeded'||
+      s.get('workflow.source.'+id)||isSharedReadonly(r)||!mergeGate(s,id).automatic)return
+    let revision:string,summary:string,authorize:(()=>void)|undefined
+    if(plan) {
+      const proof=roleReviewState(s,id).latest[plan.integrate?'git':'review']
+      if(plan.runId!==runId||proof?.decision!=='pass'||proof.runId!==runId||proof.revision!==plan.revision||
+        s.task(proof.childTaskId).status!=='done')return
+      revision=plan.revision
+      summary=proof.evidence.join('\n')
+    } else {
+      const needsQuality=()=>this.automaticReviewRequired()
+      if(!allowUnplanned||needsQuality()||t.sourceTaskId||!r.deliveryPolicy||
+        taskDetails(s,t).workflow.length)return
+      const before=JSON.stringify(mergeGate(s,id))
+      const checked=await this.reviewTask({id,expectedRunId:runId,expectedRevision:t.revision})
+      if(JSON.stringify(mergeGate(s,id))!==before)return
+      if(!('revision' in checked)||!checked.stat||needsQuality()||acceptancePlan(s,id))return
+      revision=checked.revision
+      if(r.deliveryPolicy.mode==='fast'){
+        const permit=await this.fastAuthorization(t,r,revision).catch(()=>{
+          s.event('delivery.fast.escalated','快速交付事实无法核实，转独立质量审查',id,runId)
+          return null
+        })
+        if(!permit){
+          if(listModules(s).some(m=>m.id==='review'&&m.enabled&&m.profileId))
+            await this.request('assurance.request',{id,mode:'quality',expectedRevision:t.revision,requestId:'fast-review-'+runId})
+          else s.event('quality.auto.blocked','快速门禁未通过，请启用独立质量审查',id,runId)
+          return
+        }
+        authorize=permit
+      }
+      if(JSON.stringify(mergeGate(s,id))!==before||needsQuality()||acceptancePlan(s,id))return
+      const fastCheck=authorize
+      authorize=()=>{
+        if(needsQuality())throw Error('自动审查要求已变化')
+        fastCheck?.()
+      }
+      summary='执行成功，按项目策略自动本地合入'
+    }
+    if(!mergeGate(s,id).automatic)return
+    await this.accept({id,expectedRunId:runId,expectedRevision:t.revision,revision,summary},undefined,undefined,false,authorize)
+  }
   private async tryAutoQuality(taskId:string,source:'worker'|'native'|'recovery') {
     if(this.draining||!this.store.db.isOpen)return
     let runId:string
@@ -1722,6 +2016,8 @@ export class Core {
     const flight=this.trackWorkflow(async active=>{
       if(this.store.latest(taskId).id!==runId)return
       await autoQualityReviewAsync(this.store,taskId,source,{advance:(id,prepared)=>this.workflow.advanceAsync(id,active,prepared)},active)
+      this.assertWorkflowActive(active)
+      await this.autoAccept(taskId,runId,source!=='recovery')
     }).catch(e=>{
       if(signal.aborted||this.draining||!this.store.db.isOpen)return
       if(this.store.latest(taskId).id===runId)
@@ -1954,6 +2250,9 @@ export class Core {
       let isolationReason=''
       let target
       if(resume) {
+        if(isolation==='shared-readonly' && !adapterAllowsSharedReadonly(profile.adapter)) {
+          throw new Error('ACP 适配器不提供 OS 级可验证只读沙箱隔离，不能在共享项目根续跑，请返工后改用独立工作树执行')
+        }
         target=resume
         if(isolation==='shared-readonly') {
           assertSharedReadonlyBaseline(s.root,{...resume,cwd:target.cwd,base:target.base,branch:target.branch,
@@ -1961,10 +2260,12 @@ export class Core {
         }
       } else if(requested.mode==='shared-readonly') {
         let capabilities:string[]=[]
-        try {
-          const probed=await adapter.probe(profile)
-          capabilities=Array.isArray(probed?.capabilities)?probed.capabilities:[]
-        } catch { /* 无法确认 read-only 声明时降级到独立工作树。 */ }
+        if(adapterAllowsSharedReadonly(profile.adapter)) {
+          try {
+            const probed=await adapter.probe(profile)
+            capabilities=Array.isArray(probed?.capabilities)?probed.capabilities:[]
+          } catch { /* 无法确认 read-only 声明时降级到独立工作树。 */ }
+        }
         const derived=!!t.sourceTaskId || !!s.get('workflow.source.'+t.id) || !!s.get('workflow.base.'+t.id) ||
           !!s.db.prepare("SELECT 1 FROM transitions WHERE targetTaskId=? AND mode='fork'").get(t.id)
         // 显式配置了角色步骤的普通 Worker 需要真实改动和逐级验收，不能用共享只读跳过流程。
@@ -2026,7 +2327,7 @@ export class Core {
         t.id,w.runId,{isolation,source:isolationSource,reason:isolationReason||null,base:isolationBase})
       const extra=s.get('followup.'+t.id,'')
       const sameTaskOld=old?.taskId===t.id?old:null
-      const brief=buildProjectBrief({cwd:target.cwd,projectRoot:s.root,
+      const brief=buildProjectBrief({cwd:target.cwd,projectRoot:s.root,plan:milestoneBrief(s.root,s.milestoneState().ownership),
         previousCwd:sameTaskOld?.cwd||undefined,previousRef:sameTaskOld?.base,
         relatedTasks:relatedTaskBriefs(s.tasks(),t.id),includeIndex:false})
       const makePrompt=(taskPrompt:string)=>buildWorkerPrompt({mode:resume?'resume':'new',rolePrompt:profile.role?.prompt,
@@ -2041,6 +2342,7 @@ export class Core {
       const hasManagedTools=managed && !!w.supervisorLifecycleId && ['codex','dsh'].includes(profile.adapter)
       const runWorker=(prompt:string,sessionId?:string)=>adapter.run({
         cwd:workdir,worktree:target.cwd,prompt,profile,sessionId,signal:w.controller.signal,
+        ...(profile.adapter==='acp' ? {isReadOnly:()=>this.withProjectPermissions(profile).permissionMode==='read-only'} : {}),
         ...(hasManagedTools
           ? {managedBaton:(nativeId:string,callId:string,name:string,args:Record<string,string>)=>
               this.managedTool(w,profile,managedToolGrant,nativeId,callId,name,args)} : {}),
@@ -2073,13 +2375,16 @@ export class Core {
         result=await runWorker(makePrompt(t.prompt))
       }
       w.controller.signal.throwIfAborted()
-      const text=(t.kind==='review'?sanitizeReviewResult:redact)(nonempty(result.text,'Worker 的最终结果'))
+      const rawText=nonempty(result.text,'Worker 的最终结果')
+      const storedText=t.kind==='review'||t.kind==='git'?sanitizeReviewResultForStorage(rawText):undefined
+      const text=storedText===undefined?redact(rawText):decodeReviewResult(storedText)
       const sessionId=result.sessionId && redactSupervisorCredential(result.sessionId)
       this.telemetry.releaseRun(w.runId,null)
       s.transaction(()=>{
         if(managed && sessionId) this.supervisor.observeSession(t.id,w.runId,w.supervisorLifecycleId,sessionId,'formal')
         s.db.prepare("UPDATE runs SET status='succeeded',sessionId=COALESCE(?,sessionId),result=?,updatedAt=? WHERE id=?")
           .run(managed?null:sessionId??null,text,now(),w.runId)
+        if(storedText!==undefined) s.set('workflow.reviewResultStored.'+w.runId,{hash:reviewResultHash(text),stored:storedText})
         s.markTask(t.id,'review')
         this.supervisor.taskChanged(t.id,w.runId,true)
         s.event('task.review','Worker 已结束，等待总控验收',t.id,w.runId)
@@ -2209,7 +2514,7 @@ export class Core {
       s.markRun(w.runId,'waiting_user')
       this.supervisor.taskChanged(w.taskId,w.runId,true)
       const key=ev.data?.requestId??ev.data?.id
-      if(key!=null) s.db.prepare('INSERT OR REPLACE INTO requests VALUES(?,?,?)').run(w.runId,String(key),JSON.stringify({...ev.data,requestId:String(key),question:redact(ev.message)}))
+      if(key!=null) s.db.prepare('INSERT OR REPLACE INTO requests VALUES(?,?,?)').run(w.runId,String(key),JSON.stringify({...ev.data,kind:ev.type,requestId:String(key),question:redact(ev.message)}))
     })
     const team=ev.data?.nativeTeamTask
     if(team && typeof team.id==='string' && Number.isSafeInteger(team.revision)) {
@@ -2432,7 +2737,7 @@ export class Core {
       return s.task(key)
     })
   }
-  private async accept(p:any,authorize?:()=>void,beginAcceptance?:()=>void,detachAdvancement=false) {
+  private async accept(p:any,authorize?:()=>void,beginAcceptance?:()=>void,detachAdvancement=false,automaticCheck?:()=>void) {
     authorize?.()
     const s=this.store
     let t=s.task(p.id)
@@ -2482,9 +2787,17 @@ export class Core {
       const auditKey=r.profile?.permissionMode==='read-only' && this.publicationNeedsReview(t,r)
         ?await this.readonlyAuditKey(t,r,revision):null
       this.checkAcceptanceEvidence(t,r,revision,plan,true,auditKey)
+      const gate=mergeGate(s,t.id)
+      if(gate.mergeHold)throw Error('用户禁止合入，请先显式解除限制')
+      if(!gate.automatic&&!p.approval)throw Error('手工验收请确认当前版本及目标并提供 approval')
+      const guard=()=>{
+        authorize?.()
+        automaticCheck?.()
+        if(JSON.stringify(mergeGate(s,t.id))!==JSON.stringify(gate))throw Error('发布授权或合入限制已变化，请重新复核')
+      }
       if(s.task(t.id).revision!==t.revision)throw Error('工单已变化，请重新复核')
       if(this.draining)throw Error('调度正在收尾')
-      return this.trackPublication(()=>this.acceptPublished(t,r,plan,fork,auditKey,parsed[1],parsed[2],summary,p.requestId,authorize,beginAcceptance))
+      return this.trackPublication(()=>this.acceptPublished(t,r,plan,fork,auditKey,parsed[1],parsed[2],summary,p.requestId,guard,beginAcceptance,p.approval,automaticCheck))
     }
     if(this.draining)throw Error('调度正在收尾')
     const accepted=await this.trackPublication(()=>this.publisher.recordAcceptance(()=>{
@@ -2501,6 +2814,9 @@ export class Core {
       const signal=this.workflowAbort.signal
       const advancement=this.trackWorkflow(async active=>{
         await this.workflow.onTaskAcceptedAsync(t.id,active)
+        this.assertWorkflowActive(active)
+        if(t.kind==='review'&&!acceptancePlan(s,source.taskId)?.integrate)
+          await this.autoAccept(source.taskId,source.runId)
       }).catch(e=>this.noteWorkflowFailure(e,t.id,r.id,signal)).then(()=>{
         this.schedule();this.closeIfIdle();return accepted
       })
@@ -2613,7 +2929,7 @@ export class Core {
       started.projectPolicyRevision!==r.deliveryPolicy.projectPolicyRevision ||
       started.policyVersion!==r.deliveryPolicy.policyVersion || started.policyBlocked!==undefined))
       throw Error('冻结交付策略与派发记录不一致，拒绝发布')
-    return required
+    return required || current.deliveryMode==='strict' || t.deliveryMode==='strict'
   }
   // Compare immutable objects, never the (possibly truncated) UI diff or a
   // mutable checkout. --no-renames exposes protected deletions as well as adds.
@@ -2684,9 +3000,9 @@ export class Core {
     if(!flight.evidenceKey||!this.readPublicationBinding(request))throw new PublicationPolicyRefused()
     return equivalentDelivery
   }
-  private livePolicyKey(task:{deliveryMode?:unknown}) {
+  private livePolicyKey(task:{id?:string,deliveryMode?:unknown}) {
     const project=runtimePolicy(this.store)
-    return [project.revision,project.deliveryMode,project.emergencyRevocation,task.deliveryMode??null]
+    return [project.revision,project.deliveryMode,project.emergencyRevocation,task.deliveryMode??null,task.id?mergeGate(this.store,task.id):null]
   }
   private equivalentDeliveryPolicyKey(task:{deliveryMode:unknown},run:{deliveryPolicy?:{mode?:unknown}|null}) {
     const project=runtimePolicy(this.store)
@@ -2790,6 +3106,8 @@ export class Core {
       flight.authorize?.()
       const task=s.task(request.taskId),run=s.latest(request.taskId),plan=acceptancePlan(s,task.id),fork=forkOrigin(s,task.id)
       const approved=request.sourceHead+'/'+request.sourceTree
+      const gate=mergeGate(s,task.id)
+      if(gate.mergeHold||(!gate.automatic&&flight.approval!==this.approval(task,run,approved,request.expectedTargetHead)))return null
       if(task.kind!==flight.kind||(task.sourceTaskId??null)!==flight.sourceTaskId||
         !isProjectPublicationTask(task,fork?.taskId===task.sourceTaskId?fork?.base:undefined)||
         s.get('workflow.source.'+task.id)||isSharedReadonly(run)||
@@ -2851,7 +3169,7 @@ export class Core {
     this.schedule()
   }
   private async acceptPublished(t:any,r:any,plan:ReturnType<typeof acceptancePlan>,fork:ReturnType<typeof forkOrigin>,
-    auditKey:string|null,sourceHead:string,sourceTree:string,summary:string,inputId:unknown,authorize?:()=>void,beginAcceptance?:()=>void) {
+    auditKey:string|null,sourceHead:string,sourceTree:string,summary:string,inputId:unknown,authorize?:()=>void,beginAcceptance?:()=>void,approval?:string,automaticCheck?:()=>void) {
     const s=this.store,planKey=this.planKey(plan),initialPolicyKey=JSON.stringify(this.livePolicyKey(t))
     const parameters=[t.id,t.revision,r.id,sourceHead,sourceTree,r.target,planKey]
     const key=JSON.stringify(parameters)
@@ -2873,6 +3191,8 @@ export class Core {
     let operation:PublishOperation|undefined
     try {
       const {targetBranch,expectedTargetHead}=await target
+      if(approval!==undefined&&approval!==this.approval(t,r,sourceHead+'/'+sourceTree,expectedTargetHead))
+        throw Error('手工验收版本、目标或合入限制已变化，请重新复核')
       // A proven/ambiguous old operation may now observe a different live
       // target SHA. Report its durable manual barrier, not a generic delivery
       // mismatch, and do not invoke the publisher again.
@@ -2899,7 +3219,7 @@ export class Core {
         targetBranch,expectedTargetHead,base:fork?.base??r.base,bindingRevision:t.revision,summary}
       const deltas:PublicationDeltaCache=new Map()
       const paths=await this.publicationPaths(request.base,request.sourceTree,request.expectedTargetHead,deltas)
-      const context:PublishContext={request,paths,deltas,planKey,policyKey:JSON.stringify(r.deliveryPolicy),initialPolicyKey,auditKey,authorize,kind:t.kind,sourceTaskId:t.sourceTaskId??null}
+      const context:PublishContext={approval,request,paths,deltas,planKey,policyKey:JSON.stringify(r.deliveryPolicy),initialPolicyKey,auditKey,authorize,kind:t.kind,sourceTaskId:t.sourceTaskId??null}
       // Target resolution awaits Git. Recheck before even admitting a retry to the journal.
       const assertBound=()=>{
         if(!this.publishContext.run(context,()=>this.readPublicationBinding(request)))
@@ -2932,7 +3252,13 @@ export class Core {
       assertBound()
       context.evidenceKey=this.publicationEvidenceKey(request,auditKey,paths)
       if(!context.evidenceKey && s.latest(t.id).commitHash===null)throw Error('发布前工单或执行已变化，请重新核对')
-      const outcome=await this.publishContext.run(context,()=>this.publisher.publish(request)).catch(error=>{
+      const outcome=await this.publishContext.run(context,()=>
+        s.guardPublishOrigin(t.id,()=>{
+          try {
+            automaticCheck?.()
+            return this.checkFreshAdmission(request)
+          } catch {return false}
+        },()=>this.publisher.publish(request))).catch(error=>{
         // These typed refusals come from exact preflight checks before
         // journal admission. All other publish exceptions remain uncertain.
         if(!(error instanceof MergedTreeVerificationRequired || error instanceof RepositoryVerificationRequired || error instanceof PublicationPolicyRefused))beginAcceptance?.()
@@ -3059,7 +3385,7 @@ export class Core {
     // boundary. Git acceptance must also finish before publishing the parent.
     this.assertWorkflowActive(signal)
     if(role.roleId==='git' && plan.integrate) {
-      await this.accept({id:parent.id,revision:plan.revision,summary:'按该工单授权完成质量验收与 Git 集成。\n'+verdict.evidence.join('\n')})
+      await this.autoAccept(parent.id,source.id)
     }
   }
   private acceptanceEvidence(plan:any,kind:string) {
@@ -3070,7 +3396,7 @@ export class Core {
       WHERE type='review.recorded' AND taskId=? AND runId=? AND json_extract(data,'$.revision')=?
       ORDER BY seq DESC LIMIT 1`).get(plan.taskId,plan.runId,plan.revision)
     if(verified && kind!=='git')notes.push('本次来源版本的人工复核登记（'+(verified.passed?'通过':'未通过')+
-      '；不是机器实测）\n'+String(verified.message).slice(0,1800))
+      '；不是机器实测）\n'+decodeStoredText(String(verified.message)).slice(0,1800))
     if(kind==='git') {
       const quality=roleReviewState(s,plan.taskId).latest.review
       if(quality?.decision==='pass' && quality.revision===plan.revision && quality.runId===plan.runId)
@@ -3090,7 +3416,7 @@ export class Core {
       }
       if(tree!==sourceTree)continue
       notes.push('同一文件树上的返工验收 '+repair.id+' · 提交 '+receipt.commit+' · 文件树 '+tree+
-        '。可用 git rev-parse '+receipt.commit+'^{tree} 核对与本次交付的完整文件树。\n'+String(record.message).slice(0,1200))
+        '。可用 git rev-parse '+receipt.commit+'^{tree} 核对与本次交付的完整文件树。\n'+decodeStoredText(String(record.message)).slice(0,1200))
     }
     return notes.join('\n\n')
   }
